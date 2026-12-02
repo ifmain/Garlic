@@ -1,16 +1,15 @@
 [workspace]
 resolver = "2"
+exclude = ["apps/rust-shell/rust", "apps/rust-shell/rust/registry", "apps/rust-shell/rust/registry/wire"]
 members = [
     "crates/android-bind",
     "crates/client",
     "crates/client-logic",
-    "crates/coordinator",
     "crates/relay-data",
-    "crates/relay-session",
-    "crates/rollout",
     "crates/updates",
     "crates/updates/android",
     "crates/state",
+    "crates/trusttunnel-client",
 ]
 
 [profile.release]

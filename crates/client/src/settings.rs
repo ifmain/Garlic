@@ -327,6 +327,7 @@ impl Settings {
         )?;
         for name in [
             "pairing.json",
+            "subscription-download.json",
             "account-cache.json",
             "network.json",
             "device.json",

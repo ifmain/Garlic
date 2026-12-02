@@ -15,6 +15,9 @@ jni-test = ["dep:jni-sys"]
 jni-sys = "=0.4.1"
 
 [target.'cfg(windows)'.dependencies]
+ring = "0.17"
+hickory-proto = "=0.26.3"
+socket2 = "0.6"
 tproxy-config = "=7.0.10"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_Networking_WinSock"] }
 
@@ -36,6 +39,7 @@ base64 = "0.22"
 jni-sys = { version = "=0.4.1", optional = true }
 ctrlc = { version = "3", features=["termination"] }
 garlic-client-logic = { path = "../client-logic" }
+garlic-trusttunnel = { path = "../trusttunnel-client" }
 release_cache = { package = "garlic-updates", path = "../updates" }
 garlic-relay-data = { path = "../relay-data" }
 garlic-state = { path = "../state" }

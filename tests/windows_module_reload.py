@@ -29,7 +29,8 @@ RUST = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("GARLIC_FIXTURE_BIN", RUST / "target/debug")).resolve()
 CORE = Path(os.environ.get("GARLIC_FIXTURE_CLIENT", BIN/"garlic-internal-network.exe")).resolve()
 STOCK = Path(os.environ.get("GARLIC_STOCK_CLIENT", CORE))
-DEFAULT = json.loads((RUST / "crates/coordinator/src/exchanges/modules-v1.json").read_bytes())
+SERVER = Path(os.environ.get("GARLIC_SERVER_SOURCE", RUST.parent / "Garlic-server"))
+DEFAULT_MANIFEST = SERVER / "crates/coordinator/src/exchanges/modules-v1.json"
 
 
 def certificates(folder, ca_name="fixture CA", dns_names=()):
@@ -156,7 +157,7 @@ def test(folder):
         tmp = manifest.with_suffix(".new")
         tmp.write_text(json.dumps({"abi": 1, "modules": modules}))
         os.replace(tmp, manifest)
-    publish(DEFAULT["modules"])
+    publish(json.loads(DEFAULT_MANIFEST.read_bytes())["modules"])
     port = free_port()
     origin = f"https://127.0.0.1:{port}"
     env = dict(os.environ, GARLIC_STORAGE_BIND=f"127.0.0.1:{port}", GARLIC_PUBLIC_URL=origin,
@@ -220,7 +221,7 @@ def test(folder):
         def active():
             info=request("/v1/auth/info",token=token)
             return info["exchange_versions"]+([4] if "gex4-tlv" in info.get("exchange_extensions",[]) else [])
-        for module in DEFAULT["modules"]:
+        for module in json.loads(DEFAULT_MANIFEST.read_bytes())["modules"]:
             version=module["version"]
             offered = [dict(module, record_size=2048)] if version < 4 else [module]
             publish(offered)
@@ -267,7 +268,7 @@ def test(folder):
                         seen.set()
                     release.wait(12)
 
-        publish(DEFAULT["modules"])
+        publish(json.loads(DEFAULT_MANIFEST.read_bytes())["modules"])
         wait(lambda: active()==[2,3,4])
         with socketserver.ThreadingTCPServer(("127.0.0.1",0),Stall) as stalled, contextlib.ExitStack() as stop:
             stalled.daemon_threads = True

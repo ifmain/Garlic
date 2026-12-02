@@ -13,6 +13,11 @@ mod settings;
 #[cfg(any(target_os = "android", windows))]
 mod tunnel;
 mod wire;
+mod trusttunnel;
+#[cfg(windows)]
+mod subscription_pairing;
+#[cfg(windows)]
+mod subscription_cloud;
 
 use api::Api;
 use garlic_state::StateError;
@@ -38,12 +43,17 @@ fn default_proxy_bind() -> Result<SocketAddr, StateError> {
 }
 
 pub fn run(args: &[&str]) -> Result<Value, StateError> {
+    if let ["trusttunnel", operation @ ..] = args {
+        return trusttunnel::run(operation);
+    }
     if args == ["version"] {
         return Ok(
             json!({"version":"0.9.2","platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"core_abi":1,"alpha_profiles":cfg!(feature="alpha")}),
         );
     }
     let settings = Settings::locate()?;
+    #[cfg(windows)]
+    if args == ["subscription", "pair-code"] { return subscription_pairing::generate(&settings); }
     if let ["core-update", rest @ ..] = args {
         return run_update(&settings, false, rest);
     }
@@ -159,6 +169,11 @@ pub fn run(args: &[&str]) -> Result<Value, StateError> {
             }
         }
         ["account"] => api.admin(&settings, &cfg, "account", None),
+        #[cfg(windows)]
+        ["subscription", "view"] => api.admin(&settings, &cfg, "subscription-view", None),
+        ["subscription"] => api.admin(&settings, &cfg, "subscription", None),
+        ["subscription", "approve", name, "--code-stdin"] => api.admin(&settings, &cfg, "pair-approve", Some(&json!({"code":input()?,"name":name}))),
+        ["subscription", "revoke", id] => api.admin(&settings, &cfg, "device-revoke", Some(&json!({"device_id":id}))),
         ["admin", op @ ("list" | "network")] => api.admin(&settings, &cfg, op, None),
         ["admin", op @ ("manage" | "network-set")] => {
             api.admin(&settings, &cfg, op, Some(&serde_json::from_str(&input()?)?))
@@ -181,7 +196,7 @@ pub fn run(args: &[&str]) -> Result<Value, StateError> {
             api.admin(&settings, &cfg, "manage", Some(&body))
         }
         _ => Err(
-            "usage: garlic-internal-network version | config | connect | set-key | login | logout | me | users | account | admin | proxy | proxy-status | vpn | stop | signout | takeover | core-update | echo | uppercase | reverse | http | status"
+            "usage: garlic-internal-network version | config | connect | set-key | login | logout | me | users | account | subscription | admin | proxy | proxy-status | vpn | stop | signout | takeover | core-update | echo | uppercase | reverse | http | status"
                 .into(),
         ),
     }

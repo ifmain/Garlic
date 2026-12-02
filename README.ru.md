@@ -1,4 +1,6 @@
 <h1 align="center">∞ &nbsp; Garlic Alpha</h1>
+
+Общее ядро Rust и клиенты для Windows и Android. [Garlic-server](https://github.com/ifmain/Garlic-server) · [Rust GUI](apps/rust-shell)
 <p align="center"><a href="README.md">English</a> · Русский · <a href="README.zh-CN.md">简体中文</a></p>
 
 VPN для Android и Windows на собственных Linux-серверах. Вы выбираете, где клиенты входят в сеть и через какой узел выходят в интернет.

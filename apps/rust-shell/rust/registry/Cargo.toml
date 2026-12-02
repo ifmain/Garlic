@@ -1,0 +1,10 @@
+[package]
+name = "garlic-snapshot-reader"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+garlic-snapshot-wire = { path = "wire" }
+serde_json = "1"
+uuid = "1"

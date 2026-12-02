@@ -6,3 +6,5 @@ pub mod exchange;
 pub mod gex4;
 pub mod stream;
 pub use data::{decode, Direction, Frame, InvalidFrame, MAX_PAYLOAD};
+
+pub mod subscription_pairing;

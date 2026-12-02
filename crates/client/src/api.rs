@@ -369,6 +369,9 @@ impl Api {
         let store = settings.sessions()?;
         let (method, path) = match op {
             "account" => (Method::GET, "/v1/auth/me"),
+            "subscription" | "subscription-view" => (Method::GET, "/v1/subscription/me"),
+            "pair-approve" => (Method::POST, "/v1/subscription/pair/approve"),
+            "device-revoke" => (Method::POST, "/v1/subscription/device/revoke"),
             "list" => (Method::GET, "/v1/auth/users"),
             "manage" => (Method::POST, "/v1/auth/users"),
             "network" => (Method::GET, "/v1/network"),
@@ -385,6 +388,14 @@ impl Api {
             else {
                 continue;
             };
+            #[cfg(windows)]
+            if op == "subscription-view" {
+                if let Some(view) = crate::subscription_cloud::read(settings, &self.client, endpoint, &session.token) {
+                    return Ok(view);
+                }
+            }
+            #[cfg(windows)]
+            if matches!(op, "pair-approve" | "device-revoke") { crate::subscription_cloud::forget(settings)?; }
             match self.call(
                 endpoint,
                 method.clone(),
@@ -394,6 +405,11 @@ impl Api {
                 body,
             ) {
                 Ok(v) => {
+                    #[cfg(windows)]
+                    if op == "subscription-view" {
+                        let _ = crate::subscription_cloud::forget(settings);
+                        let _ = crate::subscription_cloud::remember(settings, &self.client, endpoint, &session.token, &v);
+                    }
                     return Ok(match op {
                         "account" => {
                             settings.cache("account-cache.json", &v)?;

@@ -1,0 +1,1129 @@
+use crate::manager::{Fields, Session};
+use eframe::egui::*;
+use serde_json::Value;
+use std::path::PathBuf;
+
+#[cfg(target_os = "android")]
+mod android_cloud;
+#[cfg(target_os = "android")]
+mod android_identity;
+#[cfg(target_os = "android")]
+mod android_registry;
+#[cfg(target_os = "android")]
+mod android_ui;
+#[cfg(any(windows, target_os = "android"))]
+mod pairing_qr;
+#[cfg(any(windows, target_os = "android"))]
+mod registry;
+mod screens;
+#[cfg(windows)]
+mod tray;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Vpn,
+    Routes,
+    Subscription,
+    Devices,
+    External,
+    Rooms,
+    Apps,
+    Engines,
+    Logs,
+    Settings,
+    Profile,
+    Appearance,
+    Updates,
+    Split,
+}
+
+impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Vpn => "VPN",
+            Self::Routes => "Маршруты",
+            Self::Subscription => "Подписка",
+            Self::Devices => "Мои устройства",
+            Self::External => "External Connection",
+            Self::Rooms => "Виртуальные комнаты",
+            Self::Apps => "Подключаемые приложения",
+            Self::Engines => "Ядра подключения",
+            Self::Logs => "Журнал",
+            Self::Settings => "Настройки",
+            Self::Profile => "Профили",
+            Self::Appearance => "Оформление",
+            Self::Updates => "Обновления",
+            Self::Split => "Раздельное туннелирование",
+        }
+    }
+
+    fn menu(self) -> &'static str {
+        if self == Self::Apps {
+            "Приложения Garlic"
+        } else {
+            self.title()
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Vpn => "power",
+            Self::Routes => "route",
+            Self::Subscription => "card",
+            Self::Devices => "devices",
+            Self::External => "globe",
+            Self::Rooms => "room",
+            Self::Apps => "apps",
+            Self::Engines => "bolt",
+            Self::Logs => "file",
+            Self::Settings => "gear",
+            Self::Profile => "profile",
+            Self::Appearance => "sun",
+            Self::Updates => "update",
+            Self::Split => "route",
+        }
+    }
+}
+
+const NAV: [Page; 8] = [
+    Page::Vpn,
+    Page::Routes,
+    Page::Subscription,
+    Page::Devices,
+    Page::External,
+    Page::Rooms,
+    Page::Apps,
+    Page::Engines,
+];
+
+#[derive(Clone, Copy)]
+struct Palette {
+    page: Color32,
+    rail: Color32,
+    surface: Color32,
+    hover: Color32,
+    selected: Color32,
+    text: Color32,
+    muted: Color32,
+    line: Color32,
+    accent: Color32,
+    on_accent: Color32,
+}
+
+impl Palette {
+    fn new(dark: bool) -> Self {
+        let gray = |light, night| Color32::from_gray(if dark { night } else { light });
+        Self {
+            page: gray(255, 23),
+            rail: gray(247, 28),
+            surface: gray(246, 35),
+            hover: gray(240, 46),
+            selected: gray(234, 52),
+            text: gray(30, 240),
+            muted: gray(96, 178),
+            line: gray(228, 55),
+            accent: gray(29, 238),
+            on_accent: gray(255, 27),
+        }
+    }
+
+    fn frame(self, tinted: bool) -> Frame {
+        Frame::new()
+            .fill(if tinted { self.surface } else { self.page })
+            .stroke(Stroke::new(1.0_f32, self.line))
+            .corner_radius(13)
+            .inner_margin(16)
+    }
+}
+
+enum Confirm {
+    AddDevice,
+    RemoveDevice(String),
+    #[cfg(any(windows, target_os = "android"))]
+    RevokeDevice {
+        id: String,
+        description: String,
+    },
+    SignOut,
+    ClearLog,
+}
+
+struct Demo {
+    #[cfg(any(windows, target_os = "android"))]
+    registry: registry::RegistryView,
+    #[cfg(any(windows, target_os = "android"))]
+    pairing_form: registry::PairingForm,
+    session: Session,
+    state: Value,
+    config: Option<PathBuf>,
+    export: Option<PathBuf>,
+    android: bool,
+    palette: Palette,
+    page: Page,
+    menu: bool,
+    route: String,
+    manual: bool,
+    logo: Option<TextureHandle>,
+    notice: Option<String>,
+    confirm: Option<Confirm>,
+    #[cfg(target_os = "android")]
+    mobile_login: android_registry::Login,
+    app_name: String,
+    app_permission: String,
+    rule_path: String,
+    rule_policy: String,
+    room_name: String,
+    room_visibility: String,
+    room_code: String,
+    tests: Vec<String>,
+    verify: Option<Verification>,
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
+    #[cfg(windows)]
+    leaving: bool,
+    #[cfg(target_os = "android")]
+    android_app: winit::platform::android::activity::AndroidApp,
+}
+
+pub fn run(
+    session: Session,
+    options: eframe::NativeOptions,
+    config: Option<PathBuf>,
+    export: Option<PathBuf>,
+    verification: Option<PathBuf>,
+    android: bool,
+) -> eframe::Result {
+    #[cfg(target_os = "android")]
+    let android_app = options.android_app.clone().expect("Android activity");
+    eframe::run_native(
+        "Garlic Demo",
+        options,
+        Box::new(move |cc| {
+            let ctx = &cc.egui_ctx;
+            let mut fonts = FontDefinitions::default();
+            let system_font = if android {
+                "/system/fonts/Roboto-Regular.ttf".into()
+            } else {
+                std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into())
+                    + "/Fonts/segoeui.ttf"
+            };
+            if let Ok(data) = std::fs::read(system_font) {
+                fonts
+                    .font_data
+                    .insert("system".into(), FontData::from_owned(data).into());
+                fonts
+                    .families
+                    .get_mut(&FontFamily::Proportional)
+                    .unwrap()
+                    .insert(0, "system".into());
+            }
+            if !android {
+                let heading = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into())
+                    + "/Fonts/seguisb.ttf";
+                if let Ok(data) = std::fs::read(heading) {
+                    fonts
+                        .font_data
+                        .insert("heading".into(), FontData::from_owned(data).into());
+                    fonts.families.insert(
+                        FontFamily::Name("heading".into()),
+                        vec!["heading".into(), "system".into()],
+                    );
+                }
+            }
+            if !fonts
+                .families
+                .contains_key(&FontFamily::Name("heading".into()))
+            {
+                let heading = fonts.families[&FontFamily::Proportional].clone();
+                fonts
+                    .families
+                    .insert(FontFamily::Name("heading".into()), heading);
+            }
+            ctx.set_fonts(fonts);
+            let logo_image = logo_image();
+            if let Some(image) = &logo_image {
+                ctx.send_viewport_cmd(ViewportCommand::Icon(Some(std::sync::Arc::new(IconData {
+                    rgba: image.as_raw().to_vec(),
+                    width: image.width() as u32,
+                    height: image.height() as u32,
+                }))));
+            }
+            let logo = logo_image
+                .as_ref()
+                .map(|image| ctx.load_texture("Garlic", image.clone(), TextureOptions::LINEAR));
+            let mut demo = Demo {
+                #[cfg(any(windows, target_os = "android"))]
+                registry: Default::default(),
+                #[cfg(any(windows, target_os = "android"))]
+                pairing_form: Default::default(),
+                state: session
+                    .request("/api/state", None)
+                    .map_err(std::io::Error::other)?,
+                session,
+                config,
+                export,
+                android,
+                palette: Palette::new(false),
+                page: Page::Vpn,
+                menu: false,
+                route: "garlic".into(),
+                manual: false,
+                logo,
+                notice: None,
+                confirm: None,
+                #[cfg(target_os = "android")]
+                mobile_login: Default::default(),
+                app_name: String::new(),
+                app_permission: "lan".into(),
+                rule_path: String::new(),
+                rule_policy: "vpn".into(),
+                room_name: String::new(),
+                room_visibility: "private".into(),
+                room_code: String::new(),
+                tests: Vec::new(),
+                verify: verification.map(Verification::new),
+                #[cfg(windows)]
+                tray: if verification_enabled() {
+                    None
+                } else {
+                    logo_image.and_then(|image| tray::Tray::new(image).ok())
+                },
+                #[cfg(windows)]
+                leaving: false,
+                #[cfg(target_os = "android")]
+                android_app,
+            };
+            if demo.verify.is_none() {
+                if let Some(theme) = demo
+                    .config
+                    .as_ref()
+                    .and_then(|p| std::fs::read_to_string(p.join("theme")).ok())
+                {
+                    if ["auto", "light", "dark"].contains(&theme.as_str()) {
+                        demo.command("theme", &theme, &[]);
+                    }
+                }
+            }
+            Ok(Box::new(demo))
+        }),
+    )
+}
+
+#[cfg(windows)]
+fn verification_enabled() -> bool {
+    std::env::args_os().any(|arg| arg == "--verify-ui")
+}
+
+fn logo_image() -> Option<ColorImage> {
+    let data = include_bytes!("../assets/garlic-mark.png");
+    let mut png = png::Decoder::new(std::io::Cursor::new(data));
+    png.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = png.read_info().ok()?;
+    let mut buffer = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    let size = [info.width as usize, info.height as usize];
+    let pixels = &buffer[..info.buffer_size()];
+    match info.color_type {
+        png::ColorType::Rgba => Some(ColorImage::from_rgba_unmultiplied(size, pixels)),
+        png::ColorType::Rgb => Some(ColorImage::from_rgb(size, pixels)),
+        _ => None,
+    }
+}
+
+impl Demo {
+    fn command(&mut self, action: &str, value: &str, extra: &[(&str, &str)]) -> bool {
+        let mut fields = Fields::from([
+            ("action".into(), action.into()),
+            ("value".into(), value.into()),
+        ]);
+        fields.extend(
+            extra
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        match self.session.request("/api/command", Some(&fields)) {
+            Ok(state) => {
+                #[cfg(target_os = "android")]
+                if matches!(action, "sign-out" | "profile") {
+                    self.mobile_login = Default::default();
+                    self.registry = Default::default();
+                    self.pairing_form = Default::default();
+                }
+                self.state = state;
+                true
+            }
+            Err(error) => {
+                self.notice = Some(error);
+                false
+            }
+        }
+    }
+
+    fn navigate(&mut self, page: Page) {
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            self.registry = Default::default();
+            self.pairing_form = Default::default();
+        }
+        self.page = page;
+        self.menu = false;
+        self.notice = None;
+    }
+
+    fn text(&self, key: &str) -> &str {
+        self.state[key].as_str().unwrap_or("")
+    }
+    fn flag(&self, key: &str) -> bool {
+        self.state[key] == true
+    }
+    fn profile(&self) -> &'static str {
+        if self.flag("signedOut") {
+            "Вход"
+        } else if self.text("profile") == "work" {
+            "Рабочий"
+        } else {
+            "Личный"
+        }
+    }
+
+    fn apply_palette(&mut self, ctx: &Context) {
+        let mode = match self.text("theme") {
+            "light" => ThemePreference::Light,
+            "dark" => ThemePreference::Dark,
+            _ => {
+                #[cfg(target_os = "android")]
+                {
+                    self.android_theme()
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    ThemePreference::System
+                }
+            }
+        };
+        ctx.set_theme(mode);
+        let dark = ctx.theme() == Theme::Dark;
+        let p = Palette::new(dark);
+        self.palette = p;
+        let mut style = (*ctx.style()).clone();
+        style.spacing.item_spacing = vec2(8.0, 9.0);
+        style.spacing.button_padding = vec2(12.0, 8.0);
+        style.spacing.interact_size.y = 40.0;
+        style.animation_time = 0.14;
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::proportional(14.0));
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::proportional(14.0));
+        style.visuals.override_text_color = Some(p.text);
+        style.visuals.extreme_bg_color = p.page;
+        style.visuals.panel_fill = p.page;
+        style.visuals.window_fill = p.page;
+        style.visuals.window_stroke = Stroke::new(1.0_f32, p.line);
+        style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.line);
+        style.visuals.selection.bg_fill = p.selected;
+        for (widgets, fill) in [
+            (&mut style.visuals.widgets.inactive, p.surface),
+            (&mut style.visuals.widgets.hovered, p.hover),
+            (&mut style.visuals.widgets.active, p.selected),
+            (&mut style.visuals.widgets.open, p.selected),
+        ] {
+            widgets.corner_radius = CornerRadius::same(11);
+            widgets.bg_fill = fill;
+            widgets.weak_bg_fill = fill;
+            widgets.bg_stroke = Stroke::new(1.0_f32, p.line);
+            widgets.fg_stroke = Stroke::new(1.0_f32, p.text);
+            widgets.expansion = 0.0;
+        }
+        ctx.set_style(style);
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let width = ui.available_width();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            if let Some(logo) = &self.logo {
+                ui.add(Image::new((logo.id(), vec2(23.0, 27.0))).tint(p.text));
+            }
+            label(ui, "Garlic", 22.0, p.text, true);
+        });
+        ui.add_space(18.0);
+        for page in NAV {
+            if nav_item(ui, p, page.glyph(), page.menu(), self.page == page, width).clicked() {
+                self.navigate(page);
+            }
+        }
+        let bottom_space = ui.clip_rect().bottom() - ui.cursor().top() - 148.0;
+        ui.add_space(bottom_space.max(12.0));
+        for page in [Page::Logs, Page::Settings] {
+            let active = self.page == page
+                || (page == Page::Settings
+                    && matches!(self.page, Page::Appearance | Page::Updates | Page::Split));
+            if nav_item(ui, p, page.glyph(), page.menu(), active, width).clicked() {
+                self.navigate(page);
+            }
+        }
+        divider(ui, p);
+        if profile_item(ui, p, self.profile(), self.page == Page::Profile).clicked() {
+            self.navigate(Page::Profile);
+        }
+    }
+
+    fn body(&mut self, ui: &mut Ui, compact: bool) {
+        let p = self.palette;
+        if compact && self.menu {
+            for page in NAV
+                .into_iter()
+                .chain([Page::Logs, Page::Settings, Page::Profile])
+            {
+                if nav_item(
+                    ui,
+                    p,
+                    page.glyph(),
+                    page.menu(),
+                    self.page == page,
+                    ui.available_width(),
+                )
+                .clicked()
+                {
+                    self.navigate(page);
+                }
+            }
+            return;
+        }
+        if let Some(notice) = self.notice.clone() {
+            p.frame(true).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    label(ui, notice, 13.0, p.text, false);
+                    if button(ui, p, "Закрыть", ButtonKind::Quiet).clicked() {
+                        self.notice = None;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        }
+        self.show_page(ui, compact);
+    }
+
+    fn dialog(&mut self, ctx: &Context) {
+        let Some(confirm) = self.confirm.take() else {
+            return;
+        };
+        let (heading, description, primary) = match confirm {
+            Confirm::AddDevice => (
+                "Подключить устройство",
+                "В демо будет занят один свободный слот.",
+                "Подключить",
+            ),
+            #[cfg(any(windows, target_os = "android"))]
+            Confirm::RevokeDevice {
+                ref description, ..
+            } => ("Отозвать устройство?", description.as_str(), "Отозвать"),
+            Confirm::RemoveDevice(_) => (
+                "Удалить устройство?",
+                "В подписке освободится один слот.",
+                "Удалить",
+            ),
+            Confirm::SignOut => (
+                "Выйти из профиля?",
+                "Активное подключение этого профиля завершится.",
+                "Выйти",
+            ),
+            Confirm::ClearLog => (
+                "Очистить журнал?",
+                "Записи этого сеанса будут удалены.",
+                "Очистить",
+            ),
+        };
+        let p = self.palette;
+        let modal = Modal::new(Id::new("confirmation"))
+            .frame(p.frame(false))
+            .show(ctx, |ui| {
+                ui.set_max_width(320.0);
+                label(ui, heading, 20.0, p.text, true);
+                label(ui, description, 14.0, p.muted, false);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let apply = button(ui, p, primary, ButtonKind::Primary).clicked();
+                    let cancel = button(ui, p, "Отмена", ButtonKind::Quiet).clicked();
+                    (apply, cancel)
+                })
+                .inner
+            });
+        if modal.inner.0 {
+            match confirm {
+                Confirm::AddDevice => {
+                    self.command("add-device", "", &[]);
+                }
+                #[cfg(any(windows, target_os = "android"))]
+                Confirm::RevokeDevice { id, .. } => {
+                    self.load_registry(ctx, registry::Operation::Revoke(id))
+                }
+                Confirm::RemoveDevice(id) => {
+                    self.command("remove-device", &id, &[]);
+                }
+                Confirm::SignOut => {
+                    self.command("sign-out", "", &[]);
+                }
+                Confirm::ClearLog => {
+                    self.command("clear-log", "", &[]);
+                }
+            }
+        } else if !modal.inner.1 && !modal.should_close() {
+            self.confirm = Some(confirm);
+        }
+    }
+}
+
+impl eframe::App for Demo {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        Rgba::from(self.palette.page).to_array()
+    }
+
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if let Some(mut verification) = self.verify.take() {
+            verification.tick(self, ctx);
+            self.verify = Some(verification);
+        }
+        #[cfg(windows)]
+        self.tray_events(ctx);
+        self.apply_palette(ctx);
+        let p = self.palette;
+        let compact = self.android || ctx.content_rect().width() < 680.0;
+        if !compact {
+            let rail_width = if ctx.content_rect().width() < 1000.0 {
+                188.0
+            } else {
+                216.0
+            };
+            SidePanel::left("navigation")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_width(rail_width)
+                .frame(
+                    Frame::new()
+                        .fill(p.rail)
+                        .inner_margin(Margin::symmetric(13, 17)),
+                )
+                .show(ctx, |ui| {
+                    let rect = ui.max_rect().expand2(vec2(13.0, 17.0));
+                    ui.painter().vline(
+                        rect.right() - 0.5,
+                        rect.y_range(),
+                        Stroke::new(1.0_f32, p.line),
+                    );
+                    ScrollArea::vertical()
+                        .id_salt("sidebar-scroll")
+                        .show(ui, |ui| self.sidebar(ui));
+                });
+        }
+        TopBottomPanel::top("toolbar")
+            .exact_height(55.0)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(p.page)
+                    .inner_margin(Margin::symmetric(if compact { 16 } else { 24 }, 0)),
+            )
+            .show(ctx, |ui| {
+                let rect = ui
+                    .max_rect()
+                    .expand2(vec2(if compact { 16.0 } else { 24.0 }, 0.0));
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    Stroke::new(1.0_f32, p.line),
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 54.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if compact && glyph_button(ui, p, "menu", "Разделы").clicked() {
+                            self.menu = !self.menu;
+                        }
+                        if !compact {
+                            label(ui, "Garlic", 13.0, p.muted, false);
+                            icon(ui, "chevron", 11.0, p.muted);
+                        }
+                        if compact {
+                            if let Some(logo) = &self.logo {
+                                ui.add(Image::new((logo.id(), vec2(20.0, 24.0))).tint(p.text));
+                            }
+                            label(ui, "Garlic", 21.0, p.text, true);
+                        } else {
+                            label(ui, self.page.title(), 13.0, p.text, true);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if compact {
+                                if glyph_button(ui, p, "profile", "Профиль").clicked() {
+                                    self.navigate(Page::Profile);
+                                }
+                            } else if glyph_button(ui, p, "sun", "Оформление").clicked() {
+                                self.navigate(Page::Appearance);
+                            }
+                            if !compact && !matches!(self.page, Page::Subscription | Page::Devices)
+                            {
+                                label(
+                                    ui,
+                                    "Демо · сеть устройства не меняется",
+                                    12.0,
+                                    p.muted,
+                                    false,
+                                );
+                            }
+                        });
+                    },
+                );
+            });
+        if compact {
+            TopBottomPanel::bottom("tabs")
+                .exact_height(60.0)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(p.rail)
+                        .inner_margin(Margin::symmetric(8, 0)),
+                )
+                .show(ctx, |ui| {
+                    let rect = ui.max_rect().expand2(vec2(8.0, 0.0));
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.top() + 0.5,
+                        Stroke::new(1.0_f32, p.line),
+                    );
+                    let tabs = [Page::Vpn, Page::Routes, Page::Subscription, Page::Profile];
+                    ui.columns(tabs.len(), |columns| {
+                        for (ui, page) in columns.iter_mut().zip(tabs) {
+                            let title = if page == Page::Profile {
+                                "Профиль"
+                            } else {
+                                page.title()
+                            };
+                            if tab_item(ui, p, page.glyph(), title, self.page == page).clicked() {
+                                self.navigate(page);
+                            }
+                        }
+                    });
+                });
+        }
+        CentralPanel::default()
+            .frame(Frame::new().fill(if p.page == Color32::WHITE {
+                Color32::from_rgb(248, 248, 246)
+            } else {
+                p.page
+            }))
+            .show(ctx, |ui| {
+                ScrollArea::vertical()
+                    .id_salt(self.page.title())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(if compact { 18 } else { 24 }, 24))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width().min(1060.0));
+                                self.body(ui, compact);
+                            });
+                    });
+            });
+        self.dialog(ctx);
+    }
+}
+
+fn label(ui: &mut Ui, value: impl Into<String>, size: f32, color: Color32, bold: bool) -> Response {
+    let family = if bold {
+        FontFamily::Name("heading".into())
+    } else {
+        FontFamily::Proportional
+    };
+    ui.label(
+        RichText::new(value.into())
+            .font(FontId::new(size, family))
+            .color(color),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ButtonKind {
+    Primary,
+    Secondary,
+    Quiet,
+}
+
+fn button(ui: &mut Ui, p: Palette, title: &str, kind: ButtonKind) -> Response {
+    let (fill, stroke, text) = match kind {
+        ButtonKind::Primary => (p.accent, Stroke::NONE, p.on_accent),
+        ButtonKind::Secondary => (p.page, Stroke::new(1.0_f32, p.line), p.text),
+        ButtonKind::Quiet => (Color32::TRANSPARENT, Stroke::NONE, p.muted),
+    };
+    let control = Button::new(RichText::new(title).color(text))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(20)
+        .min_size(vec2(0.0, 40.0));
+    if ui.layout().is_vertical() {
+        ui.horizontal(|ui| ui.add(control)).inner
+    } else {
+        ui.add(control)
+    }
+}
+
+fn divider(ui: &mut Ui, p: Palette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0_f32, p.line),
+    );
+}
+
+fn nav_item(
+    ui: &mut Ui,
+    p: Palette,
+    name: &str,
+    title: &str,
+    selected: bool,
+    width: f32,
+) -> Response {
+    let available = width - 35.0;
+    let galley = ui
+        .painter()
+        .layout(title.into(), FontId::proportional(14.0), p.text, available);
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, (galley.size().y + 14.0).max(40.0)),
+        Sense::click(),
+    );
+    if selected || response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 9, if selected { p.selected } else { p.hover });
+    }
+    draw_icon(
+        ui.painter(),
+        pos2(rect.min.x + 17.0, rect.center().y),
+        name,
+        16.0,
+        p.text,
+    );
+    ui.painter().galley(
+        pos2(rect.min.x + 32.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        p.text,
+    );
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, title));
+    response
+}
+
+fn tab_item(ui: &mut Ui, p: Palette, name: &str, title: &str, selected: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 59.0), Sense::click());
+    let center = pos2(rect.center().x, rect.min.y + 21.0);
+    if selected {
+        ui.painter().rect_filled(
+            Rect::from_center_size(center, vec2(46.0, 28.0)),
+            14,
+            p.selected,
+        );
+    }
+    draw_icon(ui.painter(), center, name, 16.0, p.text);
+    ui.painter().text(
+        pos2(center.x, rect.min.y + 41.0),
+        Align2::CENTER_CENTER,
+        title,
+        FontId::proportional(11.0),
+        if selected { p.text } else { p.muted },
+    );
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, title));
+    response
+}
+
+fn profile_item(ui: &mut Ui, p: Palette, title: &str, selected: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 9, p.hover);
+    }
+    let avatar = pos2(rect.left() + 24.0, rect.center().y);
+    ui.painter().circle_filled(avatar, 16.0, p.selected);
+    let initial: String = title.chars().take(1).collect();
+    ui.painter().text(
+        avatar,
+        Align2::CENTER_CENTER,
+        initial,
+        FontId::new(14.0, FontFamily::Name("heading".into())),
+        p.text,
+    );
+    let left = rect.left() + 48.0;
+    ui.painter().text(
+        pos2(left, rect.center().y - 7.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::new(13.0, FontFamily::Name("heading".into())),
+        p.text,
+    );
+    ui.painter().text(
+        pos2(left, rect.center().y + 9.0),
+        Align2::LEFT_CENTER,
+        "Профиль",
+        FontId::proportional(12.0),
+        p.muted,
+    );
+    draw_icon(
+        ui.painter(),
+        pos2(rect.right() - 12.0, rect.center().y),
+        "chevron",
+        13.0,
+        p.muted,
+    );
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Профиль"));
+    response
+}
+
+fn glyph_button(ui: &mut Ui, p: Palette, name: &str, title: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
+    if response.hovered() || response.has_focus() {
+        ui.painter().circle_filled(rect.center(), 17.0, p.hover);
+    }
+    draw_icon(ui.painter(), rect.center(), name, 17.0, p.text);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, title));
+    response.on_hover_text(title)
+}
+
+fn icon(ui: &mut Ui, name: &str, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    draw_icon(ui.painter(), rect.center(), name, size, color);
+}
+
+fn draw_icon(p: &Painter, at: Pos2, name: &str, scale: f32, color: Color32) {
+    let scale = scale / 16.0;
+    let point = |x, y| at + vec2(x, y) * scale;
+    let stroke = Stroke::new(1.15_f32, color);
+    let line = |points: &[(f32, f32)]| {
+        p.add(Shape::line(
+            points.iter().map(|&(x, y)| point(x, y)).collect(),
+            stroke,
+        ))
+    };
+    let circle = |x, y, radius: f32| p.circle_stroke(point(x, y), radius * scale, stroke);
+    let rect = |x1, y1, x2, y2| {
+        p.rect_stroke(
+            Rect::from_two_pos(point(x1, y1), point(x2, y2)),
+            1,
+            stroke,
+            StrokeKind::Middle,
+        )
+    };
+    match name {
+        "power" => {
+            let arc = (0..=20)
+                .map(|i| {
+                    let angle = -0.97 + (i as f32 / 20.0) * 5.08;
+                    point(6.0 * angle.cos(), 6.0 * angle.sin())
+                })
+                .collect();
+            p.add(Shape::line(arc, stroke));
+            line(&[(0., -7.), (0., -1.)]);
+        }
+        "route" => {
+            circle(-4., -4., 2.2);
+            line(&[
+                (-4., -2.),
+                (-4., 5.),
+                (6., 5.),
+                (6., 1.),
+                (2., -2.),
+                (0., 1.),
+                (0., 4.),
+            ]);
+        }
+        "card" => {
+            rect(-7., -4.5, 7., 4.5);
+            line(&[(-7., -1.5), (7., -1.5)]);
+            line(&[(-5., 2.), (-2., 2.)]);
+        }
+        "devices" => {
+            rect(-6., -5., 6., 3.);
+            line(&[(-6., 3.), (-8., 6.), (8., 6.), (6., 3.)]);
+        }
+        "room" | "globe" => {
+            circle(0., 0., 7.);
+            line(&[(-6.5, 0.), (6.5, 0.)]);
+            for s in [-1., 1.] {
+                line(&[
+                    (0., -7.),
+                    (2.4 * s, -4.),
+                    (3.2 * s, 0.),
+                    (2.4 * s, 4.),
+                    (0., 7.),
+                ]);
+            }
+        }
+        "apps" => {
+            rect(-6., -6., 1., 1.);
+            rect(1., -6., 7., 0.);
+            rect(-6., 1., 0., 7.);
+        }
+        "bolt" => {
+            line(&[
+                (1., -8.),
+                (-5., 1.),
+                (-0.5, 1.),
+                (-2., 8.),
+                (5., -2.),
+                (0.5, -2.),
+                (1., -8.),
+            ]);
+        }
+        "file" => {
+            line(&[
+                (-5., -7.),
+                (1., -7.),
+                (5., -3.),
+                (5., 7.),
+                (-5., 7.),
+                (-5., -7.),
+            ]);
+            line(&[(1., -7.), (1., -3.), (5., -3.)]);
+        }
+        "gear" | "sun" => {
+            circle(0., 0., if name == "sun" { 3.5 } else { 4.4 });
+            if name == "gear" {
+                circle(0., 0., 1.4);
+            }
+            for i in 0..8 {
+                let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+                line(&[
+                    (angle.cos() * 5.8, angle.sin() * 5.8),
+                    (angle.cos() * 7.7, angle.sin() * 7.7),
+                ]);
+            }
+        }
+        "profile" => {
+            circle(0., -3.2, 3.2);
+            line(&[
+                (-6., 7.),
+                (-5., 4.),
+                (-2.5, 2.),
+                (2.5, 2.),
+                (5., 4.),
+                (6., 7.),
+            ]);
+        }
+        "exit" => {
+            line(&[(1., -6.), (-6., -7.), (-6., 7.), (1., 6.)]);
+            line(&[(-2., 0.), (7., 0.), (4., -3.)]);
+            line(&[(7., 0.), (4., 3.)]);
+        }
+        "menu" => {
+            for y in [-4., 0., 4.] {
+                line(&[(-6., y), (6., y)]);
+            }
+        }
+        "chevron" => {
+            line(&[(-2., -4.), (2., 0.), (-2., 4.)]);
+        }
+        "down" => {
+            line(&[(-4., -2.), (0., 2.), (4., -2.)]);
+        }
+        "update" => {
+            line(&[(0., -7.), (0., 3.), (-3., 0.)]);
+            line(&[(0., 3.), (3., 0.)]);
+            line(&[(-6., 3.), (-6., 7.), (6., 7.), (6., 3.)]);
+        }
+        _ => {}
+    }
+}
+
+struct Verification {
+    destination: PathBuf,
+    step: usize,
+    frame: usize,
+}
+
+impl Verification {
+    fn new(destination: PathBuf) -> Self {
+        Self {
+            destination,
+            step: 0,
+            frame: 0,
+        }
+    }
+
+    fn tick(&mut self, app: &mut Demo, ctx: &Context) {
+        let scenarios = [
+            ("light", Page::Vpn, "home"),
+            ("light", Page::Routes, "routes"),
+            ("light", Page::Devices, "devices"),
+            ("light", Page::External, "external"),
+            ("light", Page::Apps, "apps"),
+            ("light", Page::Engines, "engines"),
+            ("light", Page::Split, "split"),
+            ("light", Page::Rooms, "rooms"),
+            ("light", Page::Logs, "logs"),
+            ("light", Page::Profile, "profile"),
+            ("dark", Page::Vpn, "home"),
+            ("dark", Page::Apps, "apps"),
+            ("dark", Page::Devices, "devices"),
+            ("dark", Page::External, "external"),
+            ("dark", Page::Settings, "settings"),
+            ("light", Page::Vpn, "compact-home"),
+            ("dark", Page::Vpn, "compact-home"),
+        ];
+        let Some(&(theme, page, name)) = scenarios.get(self.step) else {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        };
+        for event in ctx.input(|input| input.events.clone()) {
+            if let Event::Screenshot { image, .. } = event {
+                if let Err(error) = save_png(
+                    &self.destination.join(format!("{theme}-{name}.png")),
+                    &image,
+                ) {
+                    let _ = std::fs::write(self.destination.join("error.txt"), error);
+                }
+                self.step += 1;
+                self.frame = 0;
+                ctx.request_repaint();
+                return;
+            }
+        }
+        if self.frame == 0 {
+            if name == "compact-home" {
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(320.0, 460.0)));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(376.0, 802.0)));
+            }
+            app.navigate(page);
+            #[cfg(windows)]
+            if page == Page::Devices && std::env::var_os("GARLIC_TEST_PAIRING_UI").is_some() {
+                app.pairing_form.qr.start(ctx.clone());
+            }
+            app.command("theme", theme, &[]);
+        } else if self.frame == 5 {
+            #[cfg(windows)]
+            if page == Page::Devices
+                && (app.pairing_form.qr.pending()
+                    || matches!(
+                        app.registry,
+                        registry::RegistryView::Idle | registry::RegistryView::Loading(_)
+                    ))
+            {
+                ctx.request_repaint_after(std::time::Duration::from_millis(25));
+                return;
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::default()));
+        }
+        self.frame += 1;
+        ctx.request_repaint_after(std::time::Duration::from_millis(25));
+    }
+}
+
+fn save_png(path: &std::path::Path, image: &ColorImage) -> Result<(), String> {
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut encoder = png::Encoder::new(file, image.width() as u32, image.height() as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(image.as_raw()))
+        .map_err(|e| e.to_string())
+}

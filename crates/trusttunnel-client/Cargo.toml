@@ -1,0 +1,18 @@
+[package]
+name = "garlic-trusttunnel"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http2", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["std","ring","tls12"] }
+tokio = { version = "1", features = ["net","rt","io-util","time","macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring","tls12"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

@@ -1,4 +1,6 @@
 <h1 align="center">∞ &nbsp; Garlic Alpha</h1>
+
+Shared Rust core and Windows/Android clients. [Garlic-server](https://github.com/ifmain/Garlic-server) · [Rust GUI](apps/rust-shell)
 <p align="center">English · <a href="README.ru.md">Русский</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
 A self-hosted VPN for Android and Windows. Run your own Linux nodes and choose where connections enter and leave your network.

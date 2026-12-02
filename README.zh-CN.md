@@ -1,4 +1,6 @@
 <h1 align="center">∞ &nbsp; Garlic Alpha</h1>
+
+共享 Rust 核心以及 Windows 和 Android 客户端. [Garlic-server](https://github.com/ifmain/Garlic-server) · [Rust GUI](apps/rust-shell)
 <p align="center"><a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · 简体中文</p>
 
 一款适用于 Android 和 Windows 的自托管 VPN。你可以在自己的 Linux 服务器上部署节点，自行决定客户端从哪里接入，以及流量从哪里访问互联网。
