@@ -87,10 +87,10 @@ try {
             $packageName = 'Garlic-0.9.23-alpha-Android.apk'
             [xml]$xml = Get-Content -Raw -LiteralPath $androidManifest
             $androidNs = 'http://schemas.android.com/apk/res/android'
-            $xml.DocumentElement.SetAttribute('package','ru.ifmain.garlic')
+            $xml.DocumentElement.SetAttribute('package','ru.ifmain.garlic.preview')
             $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'46') | Out-Null
             $xml.DocumentElement.SetAttribute('versionName',$androidNs,'0.9.23-alpha') | Out-Null
-            $xml.DocumentElement.application.SetAttribute('label',$androidNs,'Garlic') | Out-Null
+            $xml.DocumentElement.application.SetAttribute('label',$androidNs,'Garlic Preview') | Out-Null
             $androidManifest = Join-Path $scratch 'AndroidManifest.xml'
             $xml.Save($androidManifest)
         }
