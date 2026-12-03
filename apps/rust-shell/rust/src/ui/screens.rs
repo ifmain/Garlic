@@ -136,8 +136,9 @@ impl Demo {
             self.route_summary(&mut cols[1], false);
             cols[1].add_space(6.0);
             framed(&mut cols[1], p, false, 0.0, |ui| self.scope_selector(ui));
-            cols[0].add_space(6.0);
-            cols[1].add_space(6.0);
+        });
+        ui.add_space(6.0);
+        ui.columns(2, |cols| {
             framed(&mut cols[0], p, false, 0.0, |ui| {
                 if link(ui, p, "card", "Подписка", self.profile()).clicked() {
                     self.navigate(Page::Subscription);
@@ -267,14 +268,17 @@ impl Demo {
             };
             #[cfg(not(any(windows,target_os="android")))]
             let preferred = "Garlic";
-            if self.flag("connected") {
-                label(ui, self.route_details(), 18.0, p.text, true);
+            let heading = if self.flag("connected") {
+                self.route_details()
             } else if auto {
-                label(ui, "—", 18.0, p.text, true);
-                label(ui, "Маршрут появится после подключения", 13.0, p.muted, false);
+                "Ожидает подключения".to_owned()
             } else {
-                label(ui, preferred, 18.0, p.text, true);
-            }
+                preferred.to_owned()
+            };
+            let text = RichText::new(&heading)
+                .font(FontId::new(18.0, FontFamily::Name("heading".into())))
+                .color(p.text);
+            ui.add(Label::new(text).truncate()).on_hover_text(heading);
             ui.add_space(6.0);
             let mode_button = |ui: &mut Ui, title: &str, active: bool| {
                 let fill = if active { p.accent } else { p.page };
@@ -1620,4 +1624,39 @@ fn animated(ui: &mut Ui, key: &str, open: bool, content: impl FnOnce(&mut Ui)) {
         start,
         vec2(ui.available_width(), height * amount),
     ));
+}
+#[cfg(all(test, windows))]
+#[test]
+fn desktop_vpn_card_positions_survive_disconnect() {
+    fn positions(host: Option<&str>, width: f32) -> [Pos2; 4] {
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        fonts.families.insert(FontFamily::Name("heading".into()), fonts.families[&FontFamily::Proportional].clone());
+        ctx.set_fonts(fonts);
+        let mut demo = Demo {
+            connection: Default::default(), updater: Default::default(), registry: Default::default(),
+            pairing_form: Default::default(), session: Session {address: "127.0.0.1:1".parse().unwrap(), token: String::new()},
+            state: serde_json::json!({"scope":"vpn"}), config: None, export: None, android: false,
+            palette: Palette::new(false), page: Page::Vpn, menu: false, route_protocol: "trust".into(),
+            route: String::new(), manual: false, logo: None, notice: None, confirm: None,
+            app_name: String::new(), app_permission: String::new(), rule_path: String::new(),
+            rule_policy: String::new(), room_name: String::new(), room_visibility: String::new(),
+            room_code: String::new(), verify: None, tray: None, leaving: false,
+        };
+        demo.connection.host = host.map(str::to_owned);
+        demo.connection.protocol = "TrustTunnel".into();
+        let output = ctx.run(RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 660.0))), ..Default::default()
+        }, |ctx| { CentralPanel::default().show(ctx, |ui| demo.vpn(ui, false)); });
+        ["Авто", "Настроить маршруты", "Подписка", "External Connection"].map(|label| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.pos), _ => None
+            }).unwrap_or_else(|| panic!("missing {label}"))
+        })
+    }
+    for width in [690.0, 900.0] {
+        let connected = positions(Some("s2.cs2u.ru"), width);
+        assert_eq!(connected, positions(None, width));
+        assert_eq!(connected[2].y, connected[3].y);
+    }
 }

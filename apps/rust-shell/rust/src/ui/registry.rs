@@ -347,14 +347,18 @@ impl Demo {
                     }
                     for device in &sub.devices {
                         let current = sub.current_device_id.as_deref() == Some(device.id.as_str());
-                        detail_row(ui, p, Some("devices"), &device.name, if current { "Это устройство" } else { "" }, |ui| {
+                        let suffix: String = device.id.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
+                        let hint = if current { "Это устройство".to_owned() } else if device.name == "Garlic Legacy" {
+                            format!("Ожидает данных клиента · {suffix}")
+                        } else { String::new() };
+                        detail_row(ui, p, Some("devices"), &device.name, &hint, |ui| {
                             if can_manage && button(ui, p, "Отозвать", ButtonKind::Quiet).clicked()
                             {
                                 self.confirm = Some(Confirm::RevokeDevice {
                                     id: device.id.clone(),
                                     description: format!(
-                                        "«{}» будет удалено из списка активных устройств подписки.",
-                                        device.name
+                                        "Устройство «{}» (ID …{}) будет отвязано от подписки.",
+                                        device.name, suffix
                                     ),
                                 });
                             }

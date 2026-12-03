@@ -15,7 +15,26 @@ pub(super) fn model_name(app: &AndroidApp) -> String {
     fn read(app: &AndroidApp) -> Option<String> {
         let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.ok()?;
         let mut env = vm.attach_current_thread().ok()?;
-        let result = env.with_local_frame(4, |env| -> jni::errors::Result<String> {
+        let result = env.with_local_frame(12, |env| -> jni::errors::Result<String> {
+            let device_name = (|| -> jni::errors::Result<Option<String>> {
+                let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+                let resolver = env.call_method(&activity, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?.l()?;
+                let key = env.new_string("device_name")?;
+                let obj = env.call_static_method("android/provider/Settings$Global", "getString",
+                    "(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&resolver), JValue::Object(&key)])?.l()?;
+                if obj.is_null() { return Ok(None); }
+                let name: String = env.get_string(&jni::objects::JString::from(obj))?.into();
+                let name = name.trim();
+                Ok((!name.is_empty() && !name.eq_ignore_ascii_case("unknown")
+                    && name.len() <= 128 && !name.chars().any(char::is_control))
+                    .then(|| name.to_owned()))
+            })();
+            match device_name {
+                Ok(Some(name)) => return Ok(name),
+                Err(_) => env.exception_clear()?,
+                Ok(None) => {}
+            }
             let field = |env: &mut JNIEnv, id| -> jni::errors::Result<String> {
                 let obj = env.get_static_field("android/os/Build", id, "Ljava/lang/String;")?.l()?;
                 let text = jni::objects::JString::from(obj);

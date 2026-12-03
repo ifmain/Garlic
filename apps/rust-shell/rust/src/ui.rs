@@ -362,6 +362,10 @@ pub fn run(
                 if proxy {demo.command("scope","proxy",&[]); }
                 if let Err(e)=demo.connection.toggle(proxy, &demo.route_protocol, if demo.manual { &demo.route } else { "auto" }){demo.notice=Some(e.to_string());}
             }
+            #[cfg(windows)]
+            if demo.verify.is_none() && !demo.flag("signedOut") {
+                demo.load_registry(ctx, registry::Operation::Read);
+            }
             Ok(Box::new(demo))
         }),
     )

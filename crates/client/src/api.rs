@@ -564,8 +564,8 @@ impl Api {
             return Ok(live);
         }
         let mut updated = self.call(endpoint, Method::GET, "/v1/subscription/me", Some(token), None, None)?;
-        if let Some(row) = updated["devices"].as_array_mut().and_then(|rows| rows.iter_mut().find(|row| row["id"] == proof["id"])) {
-            row["name"] = proof["name"].clone();
+        if !updated["devices"].as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == proof["id"] && row["name"] == proof["name"])) {
+            updated["enrollment_error"] = json!("Сервер ещё не подтвердил имя этого компьютера.");
         }
         updated["current_device_id"] = proof["id"].clone();
         Ok(updated)
