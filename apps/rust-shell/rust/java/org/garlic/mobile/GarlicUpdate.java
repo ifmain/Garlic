@@ -30,14 +30,66 @@ final class GarlicUpdate {
     private static volatile boolean lastChannel;
     private static String dismissed = "";
     private static AlertDialog dialog;
+    private static volatile Offer offer;
+    private static volatile int percent = -1;
+    private static final class Offer {
+        final PackageInfo installed;
+        final String tag;
+        final JSONObject asset;
+        final boolean preview, important;
+        Offer(PackageInfo installed,String tag,JSONObject asset,boolean preview,boolean important) {
+            this.installed=installed; this.tag=tag; this.asset=asset; this.preview=preview; this.important=important;
+        }
+    }
+    static void stopped() {
+        if (dialog != null) dialog.dismiss();
+        dialog=null;
+    }
+    private static boolean present(GarlicActivity activity, boolean channel, boolean manual) {
+        if (activity.isFinishing() || activity.isDestroyed() || !activity.hasWindowFocus()) return false;
+        if (dialog!=null && dialog.isShowing()) return true;
+        boolean dark=(activity.getResources().getConfiguration().uiMode & 48)==32;
+        AlertDialog.Builder builder=new AlertDialog.Builder(activity,dark?android.R.style.Theme_Material_Dialog_Alert:android.R.style.Theme_Material_Light_Dialog_Alert);
+        if (percent>=0) {
+            android.widget.ProgressBar bar=new android.widget.ProgressBar(activity,null,android.R.attr.progressBarStyleHorizontal);
+            int pad=(int)(24*activity.getResources().getDisplayMetrics().density);
+            bar.setPadding(pad,pad/2,pad,pad/2);
+            bar.setProgressTintList(android.content.res.ColorStateList.valueOf(dark?-1:0xff222222));
+            AlertDialog progress=builder.setTitle("Скачиваем обновление").setView(bar).setCancelable(false).create();
+            dialog=progress; progress.show();
+            bar.post(new Runnable(){public void run(){
+                if(!progress.isShowing()) return;
+                int value=percent;
+                if(value<0){progress.dismiss();return;}
+                bar.setProgress(value); progress.setTitle("Скачиваем обновление · "+value+" %");bar.postDelayed(this,150);
+            }});
+            return true;
+        }
+        Offer item=offer;
+        if(item==null || (!channel && item.preview) || (!manual && !item.important && item.tag.equals(dismissed))) return false;
+        builder.setTitle(item.important?"Важное обновление":"Доступно обновление")
+            .setMessage("Garlic "+item.installed.versionName+" → "+item.tag.substring(6))
+            .setPositiveButton("Скачать",(d,w)->{
+                if (!busy.compareAndSet(false,true)) return;
+                percent=0;
+                activity.getWindow().getDecorView().post(()->present(activity,channel,true));
+                download(activity,item.installed,item.tag,item.asset,item.preview,item.important,true);
+            }).setCancelable(!item.important);
+        if(!item.important) builder.setNegativeButton("Позже",(d,w)->dismissed=item.tag);
+        dialog=builder.create();dialog.setOnCancelListener(d->dismissed=item.tag);
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(dark?-1:0xff222222);
+        if(!item.important)dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(dark?-1:0xff222222);
+        return true;
+    }
     static void automatic(GarlicActivity activity) {
         boolean channel = activity.includePrereleases();
-        if (showReady(activity, channel, false)) return;
+        if (showReady(activity, channel, false) || present(activity,channel,false)) return;
         if (channel != lastChannel || android.os.SystemClock.elapsedRealtime() >= nextCheck)
             start(activity, channel, true);
     }
     static void start(GarlicActivity activity, boolean channel) {
-        if (!showReady(activity, channel, true)) start(activity, channel, false);
+        if (!showReady(activity, channel, true) && !present(activity,channel,true)) start(activity, channel, false);
     }
     private static boolean showReady(GarlicActivity activity, boolean channel, boolean manual) {
         android.content.SharedPreferences prefs = activity.getSharedPreferences("updates", Activity.MODE_PRIVATE);
@@ -111,7 +163,9 @@ final class GarlicUpdate {
                 }
                 final JSONObject asset = selected;
                 final String tag = selectedTag;
-                download(activity, installed, tag, asset, preview, important, !silent);
+                offer=new Offer(installed,tag,asset,preview,important);
+                busy.set(false);
+                activity.runOnUiThread(()->present(activity,activity.includePrereleases(),!silent));
             } catch (Exception e) {
                 busy.set(false);
                 if (!silent) message(activity, "Не удалось проверить обновления: " + e.getMessage());
@@ -133,7 +187,7 @@ final class GarlicUpdate {
         while ((n = input.read(buffer)) != -1) {
             total += n;
             if (total > limit) throw new IOException("Слишком большой файл");
-            if (digest != null) digest.update(buffer, 0, n);
+            if (digest != null) { digest.update(buffer, 0, n); percent=(int)(total*100/limit); }
             out.write(buffer, 0, n);
         }
         return total;
@@ -146,7 +200,7 @@ final class GarlicUpdate {
                 android.content.SharedPreferences prefs=activity.getSharedPreferences("updates",Activity.MODE_PRIVATE);
                 if (tag.substring(6).equals(prefs.getString("readyVersion","")) && UpdateProvider.apk(activity).isFile()) {
                     prefs.edit().putBoolean("readyImportant",important).putBoolean("readyPreview",preview).apply();
-                    activity.runOnUiThread(()->showReady(activity,activity.includePrereleases(),manual));
+
                     return;
                 }
                 String url = "https://github.com/ifmain/Garlic/releases/download/" + tag + "/garlic-alpha.apk";
@@ -167,9 +221,15 @@ final class GarlicUpdate {
                     throw new IOException("Пакет, версия или подпись APK не совпадают");
                 android.system.Os.rename(tmp.getPath(), UpdateProvider.apk(activity).getPath());
                 prefs.edit().putString("readyVersion",tag.substring(6)).putBoolean("readyPreview",preview).putBoolean("readyImportant",important).apply();
-                activity.runOnUiThread(() -> showReady(activity,activity.includePrereleases(),manual));
+
             } catch (Exception e) { message(activity, "Не удалось обновить Garlic: " + e.getMessage()); }
-            finally { tmp.delete(); busy.set(false); }
+            finally {
+                tmp.delete(); busy.set(false); percent=-1;
+                activity.runOnUiThread(()->{
+                    stopped();
+                    if(showReady(activity,activity.includePrereleases(),true)) offer=null;
+                });
+            }
         }, "garlic-update-download").start();
     }
     static void install(Activity activity) {

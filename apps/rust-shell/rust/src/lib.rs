@@ -20,3 +20,6 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let _ = ui::run(session, options, config, export, None, true);
 }
 #[cfg(target_os = "android")] mod mobile_vpn;
+
+#[cfg(any(target_os="android", all(test, windows)))]
+mod control_route;

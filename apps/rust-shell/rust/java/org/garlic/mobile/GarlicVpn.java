@@ -13,7 +13,7 @@ public class GarlicVpn extends VpnService {
     static final String CONTROL = "org.garlic.mobile.VPN_CONTROL";
     static final int QUERY = 1, STOP = 2;
     private Thread worker;
-    private String route = "";
+    private volatile String route = "";
     private final android.os.Messenger control = new android.os.Messenger(new android.os.Handler(android.os.Looper.getMainLooper(), message -> {
         if (message.what == STOP && worker != null) end();
         if (message.replyTo != null) {
@@ -38,6 +38,8 @@ public class GarlicVpn extends VpnService {
     private final android.os.Handler ticker = new android.os.Handler(android.os.Looper.getMainLooper());
     private String selected = "", previousText = "";
     private long lastTime, lastDown, lastUp;
+    private long reportAt, reportDown, reportUp, startedAt;
+    private boolean reportedReady;
     private static String rate(long count, long elapsed) {
         double perSecond = 1000.0 * count / elapsed;
         if (perSecond < 1024) return Math.round(perSecond) + " Б/с";
@@ -65,6 +67,21 @@ public class GarlicVpn extends VpnService {
             if (!(title + detail).equals(previousText)) {
                 getSystemService(NotificationManager.class).notify(17, notification(title, detail));
                 previousText = title + detail;
+            }
+            if (status() == 3 && !reportedReady) {
+                reportedReady = true;
+                event(title + " готов за " + (now - startedAt) + " мс · " + route);
+                reportAt = now;
+                reportDown = down;
+                reportUp = up;
+            } else if (status() == 3 && now - reportAt >= 15000) {
+                long seconds = (now - reportAt) / 1000;
+                long received = down - reportDown, sent = up - reportUp;
+                event(title + " · за " + seconds + " с ↓ " + received + " Б ↑ " + sent + " Б"
+                    + (sent > 0 && received == 0 ? " · нет входящего трафика" : ""));
+                reportAt = now;
+                reportDown = down;
+                reportUp = up;
             }
             lastTime = now; lastDown = down; lastUp = up;
             ticker.postDelayed(this, 2000);
@@ -122,6 +139,8 @@ public class GarlicVpn extends VpnService {
         selected = request[2].startsWith("garlic") ? "Garlic" : request[2].startsWith("trust") ? "TrustTunnel" : "Dev · HTTPS";
         previousText = "";
         lastDown = trafficBytes(true); lastUp = trafficBytes(false); lastTime = android.os.SystemClock.elapsedRealtime();
+        startedAt = lastTime;
+        reportedReady = false;
         worker.start();
         ticker.post(sample);
         return START_NOT_STICKY;

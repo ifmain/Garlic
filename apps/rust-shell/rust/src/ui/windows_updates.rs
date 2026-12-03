@@ -95,6 +95,9 @@ enum View {
     Current,
     Offer(Candidate),
     Saved(PathBuf),
+    Ready(PathBuf, Vec<u8>, String, bool),
+    Downloading(u64),
+    Installing,
     Installed(PathBuf, String, bool),
     Error(String),
 }
@@ -108,6 +111,8 @@ pub(super) struct Updater {
     view: View,
     pending: Option<mpsc::Receiver<Result<View>>>,
     channel: Option<bool>,
+    bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    directory: Option<PathBuf>,
     last: Option<std::time::Instant>,
     later: bool,
     pub(super) restart: Option<(PathBuf, Option<bool>)>,
@@ -128,7 +133,7 @@ fn check(previews: bool) -> Result<View> {
     let rows = serde_json::from_slice(&raw).map_err(|_| "Неверный формат каталога релизов")?;
     Ok(select(rows, previews).map_or(View::Current, View::Offer))
 }
-fn download(c: Candidate, folder: PathBuf) -> Result<View> {
+fn download(c: Candidate, folder: PathBuf, progress: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Result<View> {
     let url = format!(
         "https://github.com/ifmain/Garlic/releases/download/{}/{}",
         c.tag, c.asset.name
@@ -141,22 +146,23 @@ fn download(c: Candidate, folder: PathBuf) -> Result<View> {
     let version = c.tag.trim_start_matches("alpha-").to_owned();
     let important = c.important;
     let sig_url = format!("{url}.sig");
-    let View::Saved(path) = save_download(c, &folder, response)? else { unreachable!() };
+    let View::Saved(path) = save_with_progress(c, &folder, response, |n| progress.store(n, std::sync::atomic::Ordering::Relaxed))? else { unreachable!() };
     let mut sig = Vec::new();
     http()?.get(sig_url).send().and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?
         .take(8193).read_to_end(&mut sig).map_err(|e| e.to_string())?;
     if sig.is_empty() || sig.len() > 8192 { return Err("Не удалось проверить установщик.".into()); }
+    Ok(View::Ready(path, sig, version, important))
+}
+
+fn install(path: PathBuf, sig: Vec<u8>, version: String, important: bool) -> Result<View> {
     use std::os::windows::{process::CommandExt, fs::OpenOptionsExt};
     // Keep the verified file immutable until the installer has exited.
     let _locked = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).map_err(|e| e.to_string())?;
-    use std::io::Write;
-    let mut signature = tempfile::NamedTempFile::new_in(&folder).map_err(|e| e.to_string())?;
-    signature.write_all(&sig).map_err(|e| e.to_string())?;
     let script = r#"$ErrorActionPreference='Stop'
 $r=[Security.Cryptography.RSA]::Create()
 $r.FromXmlString($env:GARLIC_UPDATE_PUBLIC)
 $b=[IO.File]::ReadAllBytes($env:GARLIC_UPDATE_EXE)
-$s=[IO.File]::ReadAllBytes($env:GARLIC_UPDATE_SIG)
+$s=[byte[]]$(for ($i=0;$i -lt $env:GARLIC_UPDATE_SIG.Length;$i+=2){[Convert]::ToByte($env:GARLIC_UPDATE_SIG.Substring($i,2),16)})
 if (!$r.VerifyData($b,$s,[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)) {exit 2}
 if ([Diagnostics.FileVersionInfo]::GetVersionInfo($env:GARLIC_UPDATE_EXE).ProductVersion -cne $env:GARLIC_UPDATE_VERSION) {exit 3}
 $p=Start-Process -FilePath $env:GARLIC_UPDATE_EXE -ArgumentList '--install-only' -Verb RunAs -Wait -PassThru
@@ -165,15 +171,19 @@ exit $p.ExitCode"#;
     let result = std::process::Command::new(PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
         .args(["-NoProfile","-NonInteractive","-Command",script])
         .env("GARLIC_UPDATE_PUBLIC", include_str!("../../../../windows/release-public.xml"))
-        .env("GARLIC_UPDATE_EXE",&path).env("GARLIC_UPDATE_SIG",signature.path()).env("GARLIC_UPDATE_VERSION",&version)
-        .creation_flags(0x08000000).status().map_err(|e| e.to_string())?;
-    if !result.success() { return Err("Установка не завершена. Проверьте разрешение Windows и повторите попытку.".into()); }
+        .env("GARLIC_UPDATE_EXE",&path).env("GARLIC_UPDATE_SIG",sig.iter().map(|b|format!("{b:02x}")).collect::<String>()).env("GARLIC_UPDATE_VERSION",&version)
+        .creation_flags(0x08000000).output().map_err(|e| e.to_string())?;
+    if !result.status.success() { return Err(format!("Установка не завершена ({}). {}",result.status,String::from_utf8_lossy(&result.stderr).lines().next().unwrap_or("Проверьте разрешение Windows."))); }
     let exe = PathBuf::from(std::env::var_os("ProgramFiles").ok_or("Недоступен каталог программ")?).join("Garlic Alpha").join(&version).join("Garlic.exe");
     if !exe.is_file() { return Err("Windows не подтвердила установку новой версии.".into()); }
     Ok(View::Installed(exe, version, important))
 }
 
+#[cfg(test)]
 fn save_download(c: Candidate, folder: &Path, response: impl Read) -> Result<View> {
+    save_with_progress(c,folder,response,|_| {})
+}
+fn save_with_progress(c: Candidate, folder: &Path, response: impl Read, progress: impl Fn(u64)) -> Result<View> {
     let mut response = response.take(c.asset.size + 1);
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let mut tmp = tempfile::NamedTempFile::new_in(&folder).map_err(|e| e.to_string())?;
@@ -191,6 +201,7 @@ fn save_download(c: Candidate, folder: &Path, response: impl Read) -> Result<Vie
         }
         tmp.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         hash.update(&buf[..n]);
+        progress(total);
     }
     let digest = format!("sha256:{:x}", hash.finalize());
     if total != c.asset.size
@@ -241,13 +252,8 @@ impl Updater {
                 Err(mpsc::TryRecvError::Empty) => return,
             }
         }
-        if let View::Offer(c) = &self.view {
-            let Some(dir) = dir else { self.view=View::Error("Недоступна папка обновлений.".into()); return; };
-            let folder = dir.join("updates").join(&c.tag);
-            let candidate = c.clone();
-            self.start(ctx, move || download(candidate, folder));
-            return;
-        }
+        self.directory=dir.map(Path::to_owned);
+        if matches!(self.view,View::Ready(..)|View::Offer(_)|View::Installed(..)) && self.last.is_some(){ return; }
         let interval = Duration::from_secs(3600);
         if !matches!(self.view, View::Installed(..)) && self.last.is_none_or(|t| t.elapsed() >= interval) {
             self.last = Some(std::time::Instant::now()); self.start(ctx, move || check(previews));
@@ -256,7 +262,12 @@ impl Updater {
     }
     pub(super) fn show(&mut self, ui: &mut Ui, p: Palette, _previews: bool, _folder: Option<&Path>) {
         let detail = match &self.view {
-            View::Offer(_) => "Устанавливаем обновление…",
+            View::Offer(_) | View::Ready(..) => {
+                if button(ui,p,"Открыть обновление",ButtonKind::Primary).clicked(){self.later=false;}
+                return;
+            }
+            View::Downloading(_) => "Скачиваем обновление…",
+            View::Installing => "Устанавливаем обновление…",
             View::Installed(_,version,_) => {
                 label(ui, format!("Garlic {version} установлен"), 17.0, p.text, true);
                 if button(ui,p,"Перейти к перезапуску",ButtonKind::Primary).clicked() { self.later=false; }
@@ -270,6 +281,46 @@ impl Updater {
         if !self.busy() && button(ui,p,"Проверить обновления",ButtonKind::Secondary).clicked() { self.last=None; ui.ctx().request_repaint(); }
     }
     pub(super) fn prompt(&mut self,ctx:&Context,p:Palette,connected:bool) -> Option<PathBuf> {
+        if self.later {return None}
+        let mut accept=false;
+        if let View::Offer(c)=&self.view {
+            let c=c.clone();
+            Modal::new(Id::new("garlic-download")).frame(p.frame(false)).show(ctx,|ui|{
+                label(ui,format!("Доступно обновление {}",c.tag.trim_start_matches("alpha-")),20.0,p.text,true);
+                accept=button(ui,p,"Скачать",ButtonKind::Primary).clicked();
+                if !c.important && button(ui,p,"Позже",ButtonKind::Quiet).clicked(){self.later=true;}
+            });
+            if accept {
+                let Some(dir)=self.directory.as_ref() else {self.view=View::Error("Недоступен каталог обновлений".into());return None};
+                let folder=dir.join("updates").join(&c.tag);
+                self.bytes.store(0,std::sync::atomic::Ordering::Relaxed);
+                let progress=self.bytes.clone();
+                self.view=View::Downloading(c.asset.size);
+                self.start(ctx, move || download(c,folder,progress));
+            }
+            return None;
+        }
+        if let View::Downloading(total)=self.view {
+            Modal::new(Id::new("garlic-progress")).frame(p.frame(false)).show(ctx,|ui|{
+                label(ui,"Скачиваем обновление",20.0,p.text,true);
+                ui.add(ProgressBar::new(self.bytes.load(std::sync::atomic::Ordering::Relaxed) as f32 / total as f32).fill(p.accent).show_percentage());
+            });
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return None;
+        }
+        if let View::Ready(_,_,v,important)=&self.view {
+            Modal::new(Id::new("garlic-install")).frame(p.frame(false)).show(ctx,|ui|{
+                label(ui,format!("Garlic {v} загружен"),20.0,p.text,true);
+                accept=button(ui,p,"Установить",ButtonKind::Primary).clicked();
+                if !important && button(ui,p,"Позже",ButtonKind::Quiet).clicked(){self.later=true;}
+            });
+            if accept {
+                if let View::Ready(path,sig,v,important)=std::mem::replace(&mut self.view,View::Installing){
+                    self.start(ctx,move || install(path,sig,v,important));
+                }
+            }
+            return None;
+        }
         let View::Installed(path,version,important)=&self.view else {return None};
         if self.later || self.restart.is_some() {return None}
         let mut restart=false;

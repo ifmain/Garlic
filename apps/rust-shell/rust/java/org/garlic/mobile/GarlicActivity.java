@@ -67,6 +67,7 @@ public class GarlicActivity extends NativeActivity {
         handler.post(poll); handler.postDelayed(updateTick, 1200);
     }
     @Override protected void onStop() {
+        GarlicUpdate.stopped();
         handler.removeCallbacks(updateTick); handler.removeCallbacks(poll);
         if (bound) { unbindService(connection); bound = false; service = null; }
         super.onStop();

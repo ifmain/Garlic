@@ -115,12 +115,15 @@ pub fn run_mobile_route(
         let mut claimed = None;
         let result = async {
         let mut stage = "Авторизация устройства";
+        let mut started = std::time::Instant::now();
         let ordinary = async {
             event(stage);
             let lease=client.post(url.join("/v1/auth/device/claim")?).bearer_auth(key)
                 .json(&json!({"device_id":device,"takeover":false})).send().await?.error_for_status()?.json::<Value>().await?;
             let token=lease["token"].as_str().ok_or("invalid device lease")?.to_owned();
             claimed = Some(token.clone());
+            event(&format!("Авторизация подтверждена за {} мс", started.elapsed().as_millis()));
+            started = std::time::Instant::now();
             stage = "Поиск адреса выходного узла";
             let addresses=match addresses { Some(peers) => peers, None => tokio::net::lookup_host((host.as_str(),9445)).await?.collect() };
             let endpoint=Arc::new(Endpoint{
@@ -128,6 +131,8 @@ pub fn run_mobile_route(
                 creds:Credentials{username:if token.is_empty(){"garlic".into()}else{token.clone()},password:key.into()},
                 current:Mutex::new(None)
             });
+            event(&format!("Адреса выходного узла получены за {} мс", started.elapsed().as_millis()));
+            started = std::time::Instant::now();
             stage = "Подключение TrustTunnel по HTTP/2";
             event(stage);
             let Session::H2(session)=endpoint.session().await? else {unreachable!()};
@@ -135,6 +140,7 @@ pub fn run_mobile_route(
             session.check().await?;
             stage = "Открытие UDP-канала TrustTunnel";
             drop(session.open_udp().await?);
+            event(&format!("Проверка канала TrustTunnel (HTTP/2 и UDP) за {} мс", started.elapsed().as_millis()));
             Ok::<_,StateError>((endpoint,token))
         };
         let (routes, token) = if reserve_only {
@@ -160,7 +166,7 @@ pub fn run_mobile_route(
                     } else if error.is::<tokio::time::error::Elapsed>() {
                         "тайм-аут соединения".into()
                     } else { "этап не завершён".into() };
-                    event(&format!("{stage} — {reason}"));
+                    event(&format!("{stage} — {reason} за {} мс", started.elapsed().as_millis()));
                     return Err(error);
                 }
             }
