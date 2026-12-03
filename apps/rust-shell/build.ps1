@@ -143,7 +143,7 @@ try {
                 $packageName = "Garlic-$releaseVersion-alpha-Android-Upgrade.apk"
             }
             $xml.DocumentElement.SetAttribute('package',$applicationId)
-            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'54') | Out-Null
+            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'55') | Out-Null
             $xml.DocumentElement.SetAttribute('versionName',$androidNs,$(if ($AndroidUpgradeCandidate) { $releaseVersion } else { "$releaseVersion-alpha" })) | Out-Null
             $xml.DocumentElement.application.provider.SetAttribute('authorities',$androidNs,($applicationId + '.updates')) | Out-Null
             $xml.DocumentElement.application.SetAttribute('label',$androidNs,$appLabel) | Out-Null

@@ -259,3 +259,5 @@ pub use proxy::{AndroidReserveSigner, ReserveProofChallenge, SignedReserveProof}
 
 #[cfg(target_os="android")]
 pub use android::run_mobile_garlic;
+#[cfg(target_os="android")]
+pub use tunnel::android_meter;

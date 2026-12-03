@@ -33,7 +33,7 @@ pub(super) struct Subscription {
 #[derive(Deserialize)]
 pub(super) struct Device {
     pub(super) id: String,
-    name: String,
+    pub(super) name: String,
 }
 
 #[derive(Default)]

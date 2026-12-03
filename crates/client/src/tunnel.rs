@@ -2,6 +2,9 @@ use garlic_state::StateError;
 use std::{net::SocketAddr, thread};
 use tun2proxy::{ArgDns, Args, CancellationToken};
 
+#[cfg(target_os = "android")]
+pub mod android_meter;
+
 fn options(proxy: SocketAddr) -> Result<Args, StateError> {
     if !proxy.ip().is_loopback() {
         return Err("expected local Garlic proxy".into());
@@ -202,7 +205,7 @@ pub fn android(fd: i32, proxy: SocketAddr) -> Result<Tunnel, StateError> {
     Tunnel::start(move |cancel| {
         // Java retains its ParcelFileDescriptor. Our duplicate lives until the runner has stopped.
         let _fd = owned;
-        rt.block_on(tun2proxy::run(device, 1500, opts, cancel))
+        rt.block_on(tun2proxy::run(android_meter::Meter(device), 1500, opts, cancel))
             .map_err(|e| e.to_string())?;
         Ok(())
     })

@@ -70,6 +70,8 @@ impl Metrics {
         record_limit: usize,
         relay_protocol: &Value,
     ) -> bool {
+        #[cfg(target_os="android")]
+        crate::android_meter::set_protocol(match protocol { "GEX4" => "Garlic · GEX4", "GEX3" => "Garlic · GEX3", "GEX2" => "Garlic · GEX2", _ => "Garlic" });
         let mut r = self.recent.lock().unwrap();
         let changed = r.last["origin"] != origin || r.last["via"] != json!(via);
         if !r.last.is_null() && changed {

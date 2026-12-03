@@ -208,7 +208,7 @@ struct Demo {
 
 pub fn run(
     session: Session,
-    options: eframe::NativeOptions,
+    mut options: eframe::NativeOptions,
     config: Option<PathBuf>,
     export: Option<PathBuf>,
     verification: Option<PathBuf>,
@@ -216,6 +216,10 @@ pub fn run(
 ) -> eframe::Result {
     #[cfg(target_os = "android")]
     let android_app = options.android_app.clone().expect("Android activity");
+    #[cfg(windows)]
+    if let Some(icon) = logo_image() {
+        options.viewport = options.viewport.with_icon(IconData { rgba: icon.as_raw().to_vec(), width: icon.width() as u32, height: icon.height() as u32 });
+    }
     eframe::run_native(
         "Garlic",
         options,

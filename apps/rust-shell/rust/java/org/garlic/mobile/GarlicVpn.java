@@ -33,15 +33,47 @@ public class GarlicVpn extends VpnService {
     private native boolean runTunnel(int fd, String origin, String key, String device, String directory, String mode);
     private boolean stopping;
     static int status() {return phase == 2 && ready() ? 3 : phase;}
-    @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        NotificationManager manager = getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel("tunnel", "Подключение", NotificationManager.IMPORTANCE_LOW));
-        startForeground(17, new Notification.Builder(this,"tunnel").setSmallIcon(getResources().getIdentifier("ic_garlic_notification","drawable",getPackageName()))
-            .setContentTitle("Garlic").setContentText("Служба VPN работает")
+    private static native long trafficBytes(boolean download);
+    private static native String protocol();
+    private final android.os.Handler ticker = new android.os.Handler(android.os.Looper.getMainLooper());
+    private String selected = "", previousText = "";
+    private long lastTime, lastDown, lastUp;
+    private static String rate(long count, long elapsed) {
+        double perSecond = 1000.0 * count / elapsed;
+        if (perSecond < 1024) return Math.round(perSecond) + " Б/с";
+        if (perSecond < 1048576) return String.format(java.util.Locale.getDefault(), "%.1f КиБ/с", perSecond / 1024);
+        return String.format(java.util.Locale.getDefault(), "%.1f МиБ/с", perSecond / 1048576);
+    }
+    private Notification notification(String title, String detail) {
+        return new Notification.Builder(this,"tunnel")
+            .setSmallIcon(getResources().getIdentifier("ic_garlic_notification","drawable",getPackageName()))
+            .setContentTitle(title).setContentText(detail).setShowWhen(false)
             .setContentIntent(android.app.PendingIntent.getActivity(this, 0,
                 new Intent(this, GarlicActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 android.app.PendingIntent.FLAG_IMMUTABLE))
-            .setOnlyAlertOnce(true).setOngoing(true).build());
+            .setOnlyAlertOnce(true).setOngoing(true).build();
+    }
+    private final Runnable sample = new Runnable() {
+        public void run() {
+            if (worker == null) return;
+            long now = android.os.SystemClock.elapsedRealtime();
+            long elapsed = Math.max(1, now - lastTime), down = trafficBytes(true), up = trafficBytes(false);
+            String current = protocol();
+            String title = current == null || current.isEmpty() ? selected : current;
+            String detail = status() == 3 ? "↓ " + rate(down - lastDown, elapsed) + "   ↑ " + rate(up - lastUp, elapsed)
+                : (stopping ? "Отключение…" : "Подключение…");
+            if (!(title + detail).equals(previousText)) {
+                getSystemService(NotificationManager.class).notify(17, notification(title, detail));
+                previousText = title + detail;
+            }
+            lastTime = now; lastDown = down; lastUp = up;
+            ticker.postDelayed(this, 2000);
+        }
+    };
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        manager.createNotificationChannel(new NotificationChannel("tunnel", "Подключение", NotificationManager.IMPORTANCE_LOW));
+        startForeground(17, notification("Garlic", "Подключение…"));
         if (worker != null) return START_NOT_STICKY;
         String[] request = intent == null ? null : intent.getStringArrayExtra("request");
         if (request == null || request.length != 3) { stopSelf(); return START_NOT_STICKY; }
@@ -79,6 +111,7 @@ public class GarlicVpn extends VpnService {
             } catch (Exception error) { event("Ошибка Android: "+error.getClass().getSimpleName());
             } finally {
                 new android.os.Handler(getMainLooper()).post(() -> {
+                    ticker.removeCallbacks(sample);
                     worker = null;
                     phase = stopping ? 0 : -1;
                     stopForeground(STOP_FOREGROUND_REMOVE);
@@ -86,7 +119,11 @@ public class GarlicVpn extends VpnService {
                 });
             }
         }, "Garlic tunnel");
+        selected = request[2].startsWith("garlic") ? "Garlic" : request[2].startsWith("trust") ? "TrustTunnel" : "Dev · HTTPS";
+        previousText = "";
+        lastDown = trafficBytes(true); lastUp = trafficBytes(false); lastTime = android.os.SystemClock.elapsedRealtime();
         worker.start();
+        ticker.post(sample);
         return START_NOT_STICKY;
     }
     private synchronized void event(String message) {
@@ -98,6 +135,7 @@ public class GarlicVpn extends VpnService {
     void end() {stopping = true; phase = 4; halt();}
     @Override public void onRevoke() {end(); super.onRevoke();}
     @Override public void onDestroy() {
+        ticker.removeCallbacks(sample);
         if (worker != null) end();
         super.onDestroy();
     }

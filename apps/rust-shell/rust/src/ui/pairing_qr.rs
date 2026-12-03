@@ -78,8 +78,10 @@ pub(super) fn android_proof(
     let mut body = [0; 72];
     body[..32].copy_from_slice(key.verifying_key().as_bytes());
     getrandom::fill(&mut body[32..64]).map_err(|_| "Не удалось создать код.")?;
-    // Signed platform marker followed by 160 random nonce bits.
-    body[32..44].copy_from_slice(b"GarlicOS:and");
+    use sha2::{Digest, Sha256};
+    let name = super::android_identity::model_name(app);
+    let digest = Sha256::new().chain_update(b"Garlic device name v1\0").chain_update(&body[..48]).chain_update(name.as_bytes()).finalize();
+    body[48..64].copy_from_slice(&digest[..16]);
     body[64..].copy_from_slice(&expires_at.to_be_bytes());
     let signature = key.sign(&[domain, &body].concat());
     let encoded = URL_SAFE_NO_PAD.encode([body.as_slice(), &signature.to_bytes()].concat());

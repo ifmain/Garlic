@@ -45,7 +45,8 @@ impl Connection {
             return Ok(());
         }
         let path = std::env::current_exe()?.with_file_name("garlic-internal-network.exe");
-        let mut command = Command::new(path);
+        let mut command = Command::new(&path);
+        if let Some(dir) = path.parent() { command.current_dir(dir); }
         if protocol == "garlic" {
             command.args(["garlic-desktop", if proxy_only { "proxy" } else { "system" }, country]);
             self.protocol = "Garlic".into();
@@ -147,7 +148,7 @@ pub(super) fn elevate_for_adapter() -> std::io::Result<bool> {
     };
     if result as isize <= 32 {
         return Err(std::io::Error::other(
-            "Windows не разрешила создание сетевого адаптера.",
+            "Для подключения системного VPN предоставьте права администратора. Можно также выбрать локальный прокси.",
         ));
     }
     Ok(true)

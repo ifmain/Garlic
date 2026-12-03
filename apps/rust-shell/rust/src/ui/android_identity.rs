@@ -11,6 +11,31 @@ use zeroize::Zeroizing;
 static INITIALIZE: Mutex<()> = Mutex::new(());
 const INSTALLATION_SIGNING_LABEL: &[u8] = b"Garlic Android installation Ed25519 seed v1\0";
 
+pub(super) fn model_name(app: &AndroidApp) -> String {
+    fn read(app: &AndroidApp) -> Option<String> {
+        let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.ok()?;
+        let mut env = vm.attach_current_thread().ok()?;
+        let result = env.with_local_frame(4, |env| -> jni::errors::Result<String> {
+            let field = |env: &mut JNIEnv, id| -> jni::errors::Result<String> {
+                let obj = env.get_static_field("android/os/Build", id, "Ljava/lang/String;")?.l()?;
+                let text = jni::objects::JString::from(obj);
+                Ok(env.get_string(&text)?.into())
+            };
+            let model = field(env, "MODEL")?;
+            let brand = field(env, "MANUFACTURER")?;
+            let model = model.trim();
+            let brand = brand.trim();
+            Ok(if brand.is_empty() || brand.eq_ignore_ascii_case("unknown") || model.to_lowercase().starts_with(&brand.to_lowercase()) {
+                model.to_owned()
+            } else if model.is_empty() || model.eq_ignore_ascii_case("unknown") { brand.to_owned() }
+            else { format!("{brand} {model}") })
+        });
+        if result.is_err() { let _ = env.exception_clear(); }
+        result.ok().filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown") && s.len() <= 128 && !s.chars().any(char::is_control))
+    }
+    read(app).unwrap_or_else(|| "Android".into())
+}
+
 pub(super) fn signing_key(app: &AndroidApp) -> Result<SigningKey, &'static str> {
     signing_key_from_seed(derive(app, INSTALLATION_SIGNING_LABEL)?)
 }

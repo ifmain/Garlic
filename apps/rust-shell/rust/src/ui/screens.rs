@@ -96,9 +96,25 @@ impl Demo {
         }
     }
 
+    fn scope_selector(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+                let mut scope = self.text("scope").to_owned();
+                if select(
+                    ui,
+                    p,
+                    "scope",
+                    "Режим подключения",
+                    &mut scope,
+                    &[("vpn", "Системный VPN"), ("proxy", "Локальный прокси")],
+                ) {
+                    self.command("scope", &scope, &[]);
+                }
+    }
+
     fn vpn(&mut self, ui: &mut Ui, compact: bool) {
         let p = self.palette;
         if compact {
+            if !self.android { self.scope_selector(ui); }
             self.connection_status(ui, true);
             ui.add_space(10.0);
             self.route_summary(ui, true);
@@ -119,16 +135,7 @@ impl Demo {
             });
             self.route_summary(&mut cols[1], false);
             cols[1].add_space(6.0);
-            let mode = if self.text("scope") == "vpn" {
-                "VPN для всей системы"
-            } else {
-                "Локальный прокси"
-            };
-            framed(&mut cols[1], p, false, 0.0, |ui| {
-                if link(ui, p, "devices", "Режим подключения", mode).clicked() {
-                    self.navigate(Page::Settings);
-                }
-            });
+            framed(&mut cols[1], p, false, 0.0, |ui| self.scope_selector(ui));
         });
         ui.add_space(8.0);
         ui.columns(2, |cols| {
@@ -736,20 +743,15 @@ impl Demo {
             );
             label(
                 ui,
-                format!("{} из 5 комнат · одна активная", entries(&joined).len()),
+                format!("{} из 5 комнат · {}", entries(&joined).len(), if active.is_empty() { "нет активной комнаты" } else { "одна активная" }),
                 13.0,
                 p.muted,
                 false,
             );
             if !active.is_empty() {
-                let ip = if subnet == "10.43.0.0/24" {
-                    "10.43.0.12"
-                } else {
-                    "10.42.0.12"
-                };
                 label(
                     ui,
-                    format!("Виртуальный IP  {ip}  ·  Код {active}"),
+                    format!("Код приглашения  {active}"),
                     14.0,
                     p.text,
                     false,
@@ -831,6 +833,7 @@ impl Demo {
                         app.room_code.clear();
                     }
                 }
+                label(ui, "Здесь видны публичные комнаты, созданные в этом сеансе на устройстве.", 13.0, p.muted, false);
                 for room in entries(&public) {
                     if link(ui, p, "room", s(&room[1]), "Публичная комната").clicked()
                     {
@@ -1005,17 +1008,7 @@ impl Demo {
             }
             if !self.android {
                 divider(ui, p);
-                let mut scope = self.text("scope").to_owned();
-                if select(
-                    ui,
-                    p,
-                    "scope",
-                    "Режим подключения",
-                    &mut scope,
-                    &[("vpn", "Системный VPN"), ("proxy", "Локальный прокси")],
-                ) {
-                    self.command("scope", &scope, &[]);
-                }
+                self.scope_selector(ui);
             }
         });
         #[cfg(target_os = "android")]

@@ -29,10 +29,15 @@ pub(crate) fn generate(settings: &Settings) -> Result<Value, StateError> {
         .map_err(|_| "secure random source unavailable")?;
     let expires = i64::try_from(settings::time())? + LIFETIME_SECS - 30;
     // Signed platform marker followed by 160 random nonce bits.
-    body[32..44].copy_from_slice(b"GarlicOS:win");
+    let name = std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)).unwrap_or_else(|| "Windows".into());
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(b"Garlic device name v1\0");
+    digest.update(&body[..48]);
+    digest.update(name.as_bytes());
+    body[48..64].copy_from_slice(&digest.finish().as_ref()[..16]);
     body[64..].copy_from_slice(&expires.to_be_bytes());
     let signature = key.sign(&signing_message(&body));
     let bytes = [body.as_slice(), signature.as_ref()].concat();
     let id: String = key.public_key().as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    Ok(json!({"id":id,"code":format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)), "expires_at":expires}))
+    Ok(json!({"name":name,"id":id,"code":format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)), "expires_at":expires}))
 }

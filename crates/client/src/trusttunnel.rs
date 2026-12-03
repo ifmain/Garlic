@@ -356,6 +356,12 @@ async fn serve_stream(socket: TcpStream, routes: Arc<Routes>) -> Result<(), Stat
             return Err(e);
         }
     };
+    #[cfg(target_os = "android")]
+    crate::android_meter::set_protocol(match &tunnel {
+        Channel::H2(_) => "TrustTunnel · HTTP/2",
+        Channel::H3(_) => "TrustTunnel · HTTP/3",
+        Channel::PersonalHttps(_) => "Dev · HTTPS",
+    });
     let accepted: &[u8] = if socks {
         &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
     } else {

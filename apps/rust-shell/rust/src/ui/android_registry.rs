@@ -236,6 +236,9 @@ impl Access {
                 file.persist(dir.join("node-maintenance.json")).map_err(|_| "Не удалось сохранить статус узлов.")?;
             }
         }
+        if let Some(device) = sub.devices.iter_mut().find(|d| d.id == id) {
+            device.name = super::android_identity::model_name(app);
+        }
         sub.current_device_id = Some(id.clone());
         if !sub.devices.iter().any(|d| d.id == id) && sub.enrollment_error.is_none() {
             sub.enrollment_error = Some("Этот телефон отсутствует в полученном списке. Обновите подписку при доступном координаторе.".into());
@@ -344,10 +347,12 @@ impl Access {
                 "garlic:view:v1:",
                 b"Garlic subscription view v1\0",
             )?;
-            call(
-                "/v1/subscription/device/view",
-                Some(serde_json::json!({"proof":proof})),
-            )
+            let model = super::android_identity::model_name(app);
+            let tagged = format!("{}~{}", proof, model);
+            match call("/v1/subscription/device/view", Some(serde_json::json!({"proof":tagged}))) {
+                Err("Подтвердите QR-код на устройстве с доступом к подписке.") => call("/v1/subscription/device/view",Some(serde_json::json!({"proof":proof}))),
+                result => result,
+            }
         };
         let response = match response {
             Ok(value) => value,
@@ -365,10 +370,11 @@ impl Access {
         let mut live: Value = serde_json::from_slice(&data)
             .map_err(|_| "Сервер вернул неизвестный формат подписки.")?;
         if read_only && self.key.is_some() && live["id"].is_string() {
+            let model = super::android_identity::model_name(app);
             let current = live["devices"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == id));
-            if live["devices"].is_array() && current.is_none_or(|row| row["name"] != "Garlic для Android") {
+            if live["devices"].is_array() && current.is_none_or(|row| row["name"] != model) {
                 let (code,_)=super::pairing_qr::android_proof(app,"garlic:pair:v1:",b"Garlic subscription pairing v1\0")?;
-                match call("/v1/subscription/pair/approve",Some(serde_json::json!({"code":code,"name":"Garlic для Android"}))) {
+                match call("/v1/subscription/pair/approve",Some(serde_json::json!({"code":code,"name":model}))) {
                     Ok(_) => (),
                     Err(error) => {
                         let mut sub: Subscription = serde_json::from_value(live).map_err(|_| "Не удалось прочитать подписку.")?;

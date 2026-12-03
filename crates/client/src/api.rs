@@ -554,16 +554,19 @@ impl Api {
     fn bind_installation(&self, settings: &Settings, endpoint: &str, token: &str, mut live: Value) -> Result<Value, StateError> {
         let devices = live["devices"].as_array().ok_or("invalid subscription response")?;
         let proof = crate::subscription_pairing::generate(settings)?;
-        let bound = devices.iter().any(|row| row["id"] == proof["id"] && row["name"] == "Garlic для Windows");
+        let bound = devices.iter().any(|row| row["id"] == proof["id"] && row["name"] == proof["name"]);
         live["current_device_id"] = proof["id"].clone();
         if bound { return Ok(live); }
-        let name = "Garlic для Windows";
+        let name = &proof["name"];
         let pair = json!({"code":proof["code"], "name":name});
         if self.call(endpoint, Method::POST, "/v1/subscription/pair/approve", Some(token), None, Some(&pair)).is_err() {
             live["enrollment_error"] = json!("Сервер не подтвердил привязку этого компьютера. Проверьте доступ и лимит устройств.");
             return Ok(live);
         }
         let mut updated = self.call(endpoint, Method::GET, "/v1/subscription/me", Some(token), None, None)?;
+        if let Some(row) = updated["devices"].as_array_mut().and_then(|rows| rows.iter_mut().find(|row| row["id"] == proof["id"])) {
+            row["name"] = proof["name"].clone();
+        }
         updated["current_device_id"] = proof["id"].clone();
         Ok(updated)
     }

@@ -172,6 +172,7 @@ pub fn run_mobile_route(
         // Device creation owns a synchronous runtime and runs outside this Tokio executor.
         let tunnel=tokio::task::spawn_blocking(move ||crate::tunnel::android(fd,proxy)).await??;
         let server=tokio::spawn(serve_routes(listener,Arc::new(routes)));
+        crate::android_meter::set_protocol(if reserve_active { "Dev · HTTPS" } else { "TrustTunnel" });
         ready.store(true,Ordering::Release);
         event(if reserve_active { "Резерв HTTPS готов к передаче TCP" } else { "TrustTunnel готов к передаче трафика" });
         let mut last_renew=std::time::Instant::now();

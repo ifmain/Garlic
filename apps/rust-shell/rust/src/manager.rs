@@ -9,6 +9,20 @@ const LIMIT: usize = 16_384;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const ROOM_LIMIT: usize = 5;
 
+fn room_invite() -> Result<String, &'static str> {
+    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| "Не удалось создать код приглашения")?;
+    let mut n = u128::from_be_bytes(bytes);
+    let mut digits = [b'1'; 22];
+    for digit in digits.iter_mut().rev() {
+        *digit = ALPHABET[(n % 58) as usize];
+        n /= 58;
+    }
+    let encoded = std::str::from_utf8(&digits).unwrap();
+    Ok(format!("LAN-{}-{}-{}-{}", &encoded[..6], &encoded[6..12], &encoded[12..17], &encoded[17..]))
+}
+
 pub fn routes() -> Value {
     json!([
         [
@@ -43,7 +57,7 @@ pub struct State {
     memberships: Vec<String>,
     journal: VecDeque<(u64, String)>,
     device_sequence: usize,
-    room_sequence: usize,
+
 }
 
 impl State {
@@ -76,11 +90,11 @@ impl State {
                 "autoResume":true, "devices":{"personal":[local,other], "work":[local]},
                 "rules":{}, "subnet":"auto", "roomCode":"", "roomLimit":ROOM_LIMIT, "apps":{}
             }),
-            rooms: BTreeMap::from([("LAN-DEMO".into(), ("Общая игровая".into(), "public".into()))]),
+            rooms: BTreeMap::new(),
             memberships: Vec::new(),
             journal: VecDeque::new(),
             device_sequence: 0,
-            room_sequence: 1000,
+
         };
         state.record("Запуск менеджера");
         state
@@ -150,7 +164,7 @@ impl State {
         }
         if !self.memberships.iter().any(|entry| entry == code) {
             if self.memberships.len() >= ROOM_LIMIT {
-                return Err("В демо можно состоять максимум в пяти комнатах");
+                return Err("Можно состоять максимум в пяти комнатах");
             }
             self.memberships.push(code.into());
         }
@@ -272,17 +286,17 @@ impl State {
             }
             "room-create" => {
                 if self.rooms.len() >= 32 {
-                    return Err("Достигнут лимит комнат в демо");
+                    return Err("Достигнут лимит локальных комнат");
                 }
                 let name = bounded(field("name"), 48)?;
                 check(value, &["private", "public"])?;
-                let code = format!("LAN-{}", self.room_sequence + 1);
+                let code = room_invite()?;
                 self.join(&code)?;
-                self.room_sequence += 1;
+
                 self.rooms.insert(code, (name.into(), value.into()));
             }
             "room-join" | "room-switch" => {
-                let code = bounded(value, 32)?.to_ascii_uppercase();
+                let code = bounded(value, 32)?.to_owned();
                 if !self.rooms.contains_key(&code) {
                     return Err("Комната с таким кодом не найдена");
                 }
@@ -517,7 +531,8 @@ mod tests {
         command(&[("action", "add-device")]).unwrap();
         assert!(command(&[("action", "add-device")]).is_err());
         assert!(command(&[("action", "remove-device"), ("value", "windows")]).is_err());
-        command(&[("action", "room-join"), ("value", "LAN-DEMO")]).unwrap();
+        assert!(command(&[("action", "room-join"), ("value", "LAN-DEMO")]).is_err());
+        let first = command(&[("action", "room-create"), ("value", "private"), ("name", "Первая")]).unwrap()["roomCode"].clone();
         let room = command(&[
             ("action", "room-create"),
             ("value", "private"),
@@ -527,7 +542,7 @@ mod tests {
         assert_eq!(room["joinedRooms"].as_array().unwrap().len(), 2);
         assert_eq!(
             command(&[("action", "room-leave")]).unwrap()["roomCode"],
-            "LAN-DEMO"
+            first
         );
         command(&[
             ("action", "app-grant"),

@@ -12,8 +12,17 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_halt(_: JNIEnv, _: JClas
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_reset(_: JNIEnv, _: JClass) {
+    garlic_internal_network::android_meter::set_protocol("");
     STOP.store(false, Ordering::Release);
     READY.store(false, Ordering::Release);
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_trafficBytes(_: JNIEnv, _: JClass, down: jboolean) -> jni::sys::jlong {
+    garlic_internal_network::android_meter::bytes(down != 0) as i64
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_protocol(env: JNIEnv, _: JClass) -> jni::sys::jstring {
+    env.new_string(garlic_internal_network::android_meter::protocol()).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_ready(_: JNIEnv, _: JClass) -> jboolean {
