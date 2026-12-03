@@ -4,7 +4,31 @@ fn main() {
         println!("cargo:rerun-if-changed={}", icon.display());
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         std::fs::copy(icon, out.join("garlic.ico")).unwrap();
-        std::fs::write(out.join("icon.rc"), "1 ICON \"garlic.ico\"").unwrap();
+        let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+        let major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap();
+        let minor = std::env::var("CARGO_PKG_VERSION_MINOR").unwrap();
+        let patch = std::env::var("CARGO_PKG_VERSION_PATCH").unwrap();
+        let resource = format!(
+            r#"1 ICON "garlic.ico"
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+BEGIN
+    BLOCK "StringFileInfo" BEGIN
+        BLOCK "040904b0" BEGIN
+            VALUE "ProductName", "Garlic"
+            VALUE "FileDescription", "Garlic"
+            VALUE "FileVersion", "{version}"
+            VALUE "ProductVersion", "{version}"
+        END
+    END
+    BLOCK "VarFileInfo" BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+        );
+        std::fs::write(out.join("icon.rc"), resource).unwrap();
         let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
         let (tool, args, file): (&str, &[&str], &str) = if msvc {
             ("rc.exe", &["/fo", "icon.res", "icon.rc"], "icon.res")

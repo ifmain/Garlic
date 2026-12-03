@@ -1019,7 +1019,7 @@ fn profile_item(ui: &mut Ui, p: Palette, title: &str, selected: bool) -> Respons
     ui.painter().text(
         pos2(left, rect.center().y + 9.0),
         Align2::LEFT_CENTER,
-        "Профиль",
+        concat!("Версия ", env!("CARGO_PKG_VERSION")),
         FontId::proportional(12.0),
         p.muted,
     );
