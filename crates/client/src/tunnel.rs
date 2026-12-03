@@ -145,10 +145,23 @@ pub fn android(fd: i32, proxy: SocketAddr) -> Result<Tunnel, StateError> {
 }
 
 #[cfg(windows)]
+pub(crate) type ReserveEgress = std::sync::Arc<std::sync::OnceLock<std::sync::Arc<direct_proxy::Egress>>>;
+
+#[cfg(windows)]
 pub(super) fn windows(
     proxy: SocketAddr,
     bypass: std::collections::BTreeSet<std::net::Ipv4Addr>,
     ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Tunnel, StateError> {
+    windows_with_reserve(proxy, bypass, ready, None)
+}
+
+#[cfg(windows)]
+pub(super) fn windows_with_reserve(
+    proxy: SocketAddr,
+    bypass: std::collections::BTreeSet<std::net::Ipv4Addr>,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reserve: Option<ReserveEgress>,
 ) -> Result<Tunnel, StateError> {
     let mut opts = options(proxy)?;
     opts.setup(false);
@@ -181,8 +194,11 @@ pub(super) fn windows(
             if token.is_cancelled() {
                 return Ok(());
             }
-            let egress = network.enable(bypass)?;
-            let direct_proxy = direct_proxy::DirectProxy::bind(egress).await?;
+            let egress = std::sync::Arc::new(network.enable(bypass)?);
+            let direct_proxy = direct_proxy::DirectProxy::bind(egress.clone()).await?;
+            if let Some(reserve) = reserve {
+                reserve.set(egress).map_err(|_| "reserve egress already initialized")?;
+            }
             if token.is_cancelled() {
                 return Ok(());
             }

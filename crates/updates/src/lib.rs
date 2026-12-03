@@ -1,6 +1,7 @@
 //! Authenticated release manifests and the native five-field update cache.
 mod download;
 pub mod profile;
+pub mod android_reserve;
 pub mod guest;
 pub mod wire;
 pub mod canvas;

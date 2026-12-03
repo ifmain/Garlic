@@ -1,0 +1,122 @@
+use super::*;
+use crate::{api::Api, device::Devices, settings::Settings};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::time::sleep;
+
+pub(crate) fn desktop(proxy_only: bool) -> Result<Value, StateError> {
+    let settings = Settings::locate()?;
+    let mut cfg = settings.load_effective()?;
+    let reserve = Arc::new(DesktopReserve::load(&settings, proxy_only));
+    let (api, bypass) = Api::for_windows_vpn(&mut cfg, reserve.enabled(), &settings)?;
+    let sessions = settings.sessions()?;
+    let devices = Arc::new(Devices::new(api.clone(), &settings)?);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    // The operator's CA file is global: a broken trust policy is fatal.
+    let mut base_roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = std::env::var_os("GARLIC_CA_CERT") {
+        for cert in CertificateDer::pem_file_iter(path)? {
+            base_roots.add(cert?)?;
+        }
+    }
+    let mut chosen = None;
+    let mut ordinary_blocked = false;
+    for (i, origin) in cfg.storage_urls.iter().enumerate() {
+        // A node must pass all checks on its own; never reuse another node's lease or CA.
+        let try_origin = || -> Result<Arc<Endpoint>, StateError> {
+            let session = sessions.entries.get(origin)
+                .filter(|s| !s.token.is_empty() && s.expires_at > crate::settings::time())
+                .ok_or("missing or expired TrustTunnel session")?;
+            let lease = devices.claim(origin, session, false)?;
+            let url = url::Url::parse(origin)?;
+            let host = url.host_str().ok_or("missing TrustTunnel hostname")?;
+            let mut roots = base_roots.clone();
+            if let Some(der) = api.exchange_ca(origin)? {
+                roots.add(CertificateDer::from(der))?;
+            }
+            let endpoint = Arc::new(Endpoint {
+                http3: false,
+                host: host.into(),
+                addresses: api.exchange_peers(host, 9445)?,
+                roots,
+                creds: Credentials {
+                    username: lease.unwrap_or_else(|| "garlic".into()),
+                    password: session.token.clone(),
+                },
+                current: Mutex::new(None),
+            });
+            rt.block_on(async {
+                // Bound the entire probe, including the HTTP/2 upgrade.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let Session::H2(session) = endpoint.session().await? else {
+                        unreachable!()
+                    };
+                    session.check().await?;
+                    drop(session.open_udp().await?);
+                    Ok::<_, StateError>(())
+                })
+                .await
+            })??;
+            Ok(endpoint)
+        };
+        match try_origin() {
+            Ok(endpoint) => {
+                chosen = Some((endpoint, i + 1 == cfg.storage_urls.len()));
+                break;
+            }
+            Err(error) => {
+                // Reachable denial, invalid trust, or indeterminate policy is
+                // not authorization to go around that ordinary route.
+                ordinary_blocked |= !garlic_trusttunnel::transport_unavailable(error.as_ref())
+                    && !error.downcast_ref::<reqwest::Error>().is_some_and(|err| err.is_timeout());
+            }
+        }
+    }
+    let (routes, host, startup_route, egress) = if let Some((primary, no_unchecked_alternates)) = chosen {
+        let host = primary.host.clone();
+        if no_unchecked_alternates && !ordinary_blocked && reserve.enabled() {
+            (Routes::with_reserve(Some(primary), reserve.clone()), host, "trusttunnel", reserve.egress())
+        } else {
+            (Routes::ordinary_only(primary), host, "trusttunnel", None)
+        }
+    } else if reserve.enabled() && !ordinary_blocked {
+        let host = rt.block_on(reserve.startup_host())?;
+        (Routes::with_reserve(None, reserve.clone()), host, "personal-https-reserve", reserve.egress())
+    } else {
+        return Err("no authenticated TrustTunnel route is available".into());
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let input_stop = stop.clone();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        input_stop.store(true, Ordering::Release);
+    });
+    rt.block_on(async {
+        let listener=TcpListener::bind(("127.0.0.1",0)).await?;
+        let addr=listener.local_addr()?;
+        let ready=Arc::new(AtomicBool::new(proxy_only));
+        let adapter = if proxy_only { None } else {
+            Some(crate::tunnel::windows_with_reserve(addr, bypass, ready.clone(), egress)?)
+        };
+        let task = tokio::spawn(serve_routes(listener, Arc::new(routes)));
+        let mut announced=false;
+        let mut renewal=tokio::time::interval(Duration::from_secs(8));
+        while !stop.load(Ordering::Acquire) && !task.is_finished() && adapter.as_ref().is_none_or(|a| a.active()) {
+            if !announced && ready.load(Ordering::Acquire) {
+                println!("{}",json!({"state":"ready","host":host,"proxy":addr,"route":startup_route}));
+                announced=true;
+            }
+            tokio::select! {
+                _=renewal.tick()=>{let devices=devices.clone(); tokio::task::spawn_blocking(move || devices.maintain()).await?;}
+                _=sleep(Duration::from_millis(100))=>{}
+            }
+        }
+        task.abort();
+        if let Some(adapter)=adapter {adapter.shutdown()?;}
+        if !stop.load(Ordering::Acquire) {return Err("TrustTunnel unexpectedly stopped".into())}
+        Ok(json!({"state":"stopped"}))
+    })
+}

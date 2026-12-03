@@ -91,13 +91,27 @@ pub fn create<T: Serialize>(path: &Path, data: &T) -> Result<(), StateError> {
     write(path, data, true)
 }
 fn write<T: Serialize>(path: &Path, data: &T, create_only: bool) -> Result<(), StateError> {
+    write_atomic(path, create_only, |file| {
+        serde_json::to_writer_pretty(&mut *file, data)?;
+        file.write_all(b"\n")?;
+        Ok(())
+    })
+}
+
+/// Atomically replace one file with the exact validated bytes.
+pub fn save_bytes(path: &Path, data: &[u8]) -> Result<(), StateError> {
+    write_atomic(path, false, |file| Ok(file.write_all(data)?))
+}
+
+fn write_atomic(
+    path: &Path, create_only: bool, fill: impl FnOnce(&mut File) -> Result<(), StateError>,
+) -> Result<(), StateError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(tmp.as_file_mut(), data)?;
-    tmp.write_all(b"\n")?;
+    fill(tmp.as_file_mut())?;
     tmp.as_file().sync_all()?;
     if create_only {
         tmp.persist_noclobber(path)?;

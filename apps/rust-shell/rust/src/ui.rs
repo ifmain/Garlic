@@ -6,9 +6,11 @@ use std::path::PathBuf;
 #[cfg(target_os = "android")]
 mod android_cloud;
 #[cfg(target_os = "android")]
-mod android_identity;
+pub(crate) mod android_identity;
 #[cfg(target_os = "android")]
 mod android_registry;
+#[cfg(target_os = "android")]
+mod android_reserve_ui;
 #[cfg(target_os = "android")]
 mod android_ui;
 #[cfg(any(windows, target_os = "android"))]
@@ -148,7 +150,13 @@ enum Confirm {
     ClearLog,
 }
 
+#[cfg(windows)]
+#[path = "ui/windows_connection.rs"]
+mod windows_connection;
+
 struct Demo {
+    #[cfg(windows)]
+    connection: windows_connection::Connection,
     #[cfg(any(windows, target_os = "android"))]
     registry: registry::RegistryView,
     #[cfg(any(windows, target_os = "android"))]
@@ -168,6 +176,8 @@ struct Demo {
     confirm: Option<Confirm>,
     #[cfg(target_os = "android")]
     mobile_login: android_registry::Login,
+    #[cfg(target_os = "android")]
+    reserve_ui: android_reserve_ui::ReserveUi,
     app_name: String,
     app_permission: String,
     rule_path: String,
@@ -196,7 +206,7 @@ pub fn run(
     #[cfg(target_os = "android")]
     let android_app = options.android_app.clone().expect("Android activity");
     eframe::run_native(
-        "Garlic Demo",
+        "Garlic",
         options,
         Box::new(move |cc| {
             let ctx = &cc.egui_ctx;
@@ -252,6 +262,8 @@ pub fn run(
                 .as_ref()
                 .map(|image| ctx.load_texture("Garlic", image.clone(), TextureOptions::LINEAR));
             let mut demo = Demo {
+                #[cfg(windows)]
+                connection: Default::default(),
                 #[cfg(any(windows, target_os = "android"))]
                 registry: Default::default(),
                 #[cfg(any(windows, target_os = "android"))]
@@ -273,6 +285,8 @@ pub fn run(
                 confirm: None,
                 #[cfg(target_os = "android")]
                 mobile_login: Default::default(),
+                #[cfg(target_os = "android")]
+                reserve_ui: Default::default(),
                 app_name: String::new(),
                 app_permission: "lan".into(),
                 rule_path: String::new(),
@@ -293,6 +307,8 @@ pub fn run(
                 #[cfg(target_os = "android")]
                 android_app,
             };
+            #[cfg(windows)]
+            if std::env::args_os().any(|arg|arg=="--local-proxy"){demo.command("scope","proxy",&[]);}
             if demo.verify.is_none() {
                 if let Some(theme) = demo
                     .config
@@ -303,6 +319,10 @@ pub fn run(
                         demo.command("theme", &theme, &[]);
                     }
                 }
+            }
+            #[cfg(windows)]
+            if std::env::args_os().any(|arg|arg=="--connect-system"){
+                if let Err(e)=demo.connection.toggle(false){demo.notice=Some(e.to_string());}
             }
             Ok(Box::new(demo))
         }),
@@ -332,6 +352,21 @@ fn logo_image() -> Option<ColorImage> {
 
 impl Demo {
     fn command(&mut self, action: &str, value: &str, extra: &[(&str, &str)]) -> bool {
+        #[cfg(target_os = "android")]
+        if action=="connect" {return self.toggle_mobile()}
+        #[cfg(windows)]
+        if action == "connect" {
+            let proxy_only = self.text("scope") != "vpn";
+            if !proxy_only && !self.connection.running() {
+                match windows_connection::elevate_for_adapter() {
+                    Ok(true)=>{self.leaving=true;return true},
+                    Ok(false)=>{},
+                    Err(e)=>{self.notice=Some(e.to_string());return false},
+                }
+            }
+            if let Err(error) = self.connection.toggle(proxy_only) {self.notice=Some(error.to_string()); return false}
+            return true
+        }
         let mut fields = Fields::from([
             ("action".into(), action.into()),
             ("value".into(), value.into()),
@@ -345,7 +380,8 @@ impl Demo {
             Ok(state) => {
                 #[cfg(target_os = "android")]
                 if matches!(action, "sign-out" | "profile") {
-                    self.mobile_login = Default::default();
+                    self.mobile_login.reset_after_profile_change();
+                    self.reserve_ui.cancel();
                     self.registry = Default::default();
                     self.pairing_form = Default::default();
                 }
@@ -374,6 +410,10 @@ impl Demo {
         self.state[key].as_str().unwrap_or("")
     }
     fn flag(&self, key: &str) -> bool {
+        #[cfg(target_os = "android")]
+        if key=="connected" {return self.mobile_status()==3}
+        #[cfg(windows)]
+        if key=="connected" {return self.connection.host.is_some()}
         self.state[key] == true
     }
     fn profile(&self) -> &'static str {
@@ -584,6 +624,18 @@ impl eframe::App for Demo {
     }
 
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        #[cfg(target_os = "android")]
+        {
+            self.tick_android_resume(ctx);
+            ctx.request_repaint_after(std::time::Duration::from_millis(400));
+        }
+        #[cfg(windows)]
+        if self.leaving {ctx.send_viewport_cmd(ViewportCommand::Close);}
+        #[cfg(windows)]
+        if self.connection.running() {
+            if let Some(error)=self.connection.poll(){self.notice=Some(error)}
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
         if let Some(mut verification) = self.verify.take() {
             verification.tick(self, ctx);
             self.verify = Some(verification);
@@ -664,16 +716,7 @@ impl eframe::App for Demo {
                             } else if glyph_button(ui, p, "sun", "Оформление").clicked() {
                                 self.navigate(Page::Appearance);
                             }
-                            if !compact && !matches!(self.page, Page::Subscription | Page::Devices)
-                            {
-                                label(
-                                    ui,
-                                    "Демо · сеть устройства не меняется",
-                                    12.0,
-                                    p.muted,
-                                    false,
-                                );
-                            }
+
                         });
                     },
                 );

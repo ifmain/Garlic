@@ -10,6 +10,30 @@ use tokio::{net::TcpStream, task::AbortHandle, time::timeout};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Tunnel = TokioIo<hyper::upgrade::Upgraded>;
+
+/// To select an independently authenticated alternative, the caller must
+/// distinguish an unreachable transport from a certificate, authorization or
+/// CONNECT refusal. In particular no HTTP response status is an outage.
+pub fn transport_unavailable(error: &(dyn std::error::Error + 'static)) -> bool {
+    use io::ErrorKind::*;
+    let mut cause = Some(error);
+    while let Some(err) = cause {
+        if err.is::<tokio::time::error::Elapsed>() {
+            return true;
+        }
+        if let Some(http) = err.downcast_ref::<hyper::Error>() {
+            if http.is_closed() || http.is_shutdown() || http.is_incomplete_message() {
+                return true;
+            }
+        }
+        if let Some(io) = err.downcast_ref::<io::Error>() {
+            return matches!(io.kind(), ConnectionRefused | ConnectionReset | ConnectionAborted |
+                NotConnected | BrokenPipe | TimedOut | HostUnreachable | NetworkUnreachable);
+        }
+        cause = err.source();
+    }
+    false
+}
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 mod h3_session;

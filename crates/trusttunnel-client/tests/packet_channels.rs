@@ -91,15 +91,16 @@ fn reference_tcp_udp() -> Result<(), Error> {
             let tcp = std::env::var("GARLIC_TEST_TCP")?;
             let udp: SocketAddr = std::env::var("GARLIC_TEST_UDP")?.parse()?;
             let password = std::env::var("GARLIC_TEST_PASSWORD")?;
+            let username = std::env::var("GARLIC_TEST_USER").unwrap_or_else(|_| "fixture".into());
             let rejected =
-                H2Session::connect("localhost", port, roots.clone(), "fixture", "incorrect")
+                H2Session::connect("localhost", port, roots.clone(), &username, "incorrect")
                     .await?;
             assert!(
                 rejected.open_tcp(&tcp).await.is_err(),
                 "wrong credentials accepted"
             );
             let session =
-                H2Session::connect("localhost", port, roots, "fixture", &password).await?;
+                H2Session::connect("localhost", port, roots, &username, &password).await?;
             session.check().await?;
             let mut connection = session.open_tcp(&tcp).await?;
             let mut datagrams = session.open_udp().await?;

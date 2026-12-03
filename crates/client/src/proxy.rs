@@ -26,6 +26,21 @@ use std::{
 use uuid::Uuid;
 
 mod health;
+mod reserve_proof;
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod android_reserve;
+#[cfg(any(target_os = "android", all(test, unix)))]
+pub use android_reserve::{AndroidHttpsReserve, ProtectSocket};
+#[cfg(target_os = "android")]
+pub use android_reserve::{AndroidReserveApproval, APPROVAL_FILE as ANDROID_RESERVE_APPROVAL_FILE};
+#[cfg(target_os = "android")]
+pub use reserve_proof::{AndroidReserveSigner, ReserveProofChallenge, SignedReserveProof};
+#[cfg(any(windows, test))]
+mod desktop_reserve;
+#[cfg(any(windows, test))]
+pub(crate) use desktop_reserve::DesktopReserve;
+#[cfg(any(windows, target_os = "android", test))]
+pub(crate) use connector::Stream as ReserveStream;
 mod connector;
 
 struct Endpoint {
@@ -58,11 +73,15 @@ struct Proxy {
 }
 pub(super) enum Request {
     Connect(String, bool),
+    Udp(SocketAddr),
     Status,
     Pac,
 }
 
 pub(super) fn receive_request(s: &mut TcpStream) -> Result<Request, StateError> {
+    receive_proxy_request(s,false)
+}
+pub(super) fn receive_proxy_request(s:&mut TcpStream, allow_udp:bool)->Result<Request,StateError>{
     let mut first = [0];
     s.read_exact(&mut first)?;
     if first[0] == 5 {
@@ -77,7 +96,8 @@ pub(super) fn receive_request(s: &mut TcpStream) -> Result<Request, StateError> 
         s.write_all(&[5, 0])?;
         let mut header = [0; 4];
         s.read_exact(&mut header)?;
-        if header[..3] != [5, 1, 0] {
+        let udp=allow_udp && header[..3]==[5,3,0];
+        if !udp && header[..3] != [5, 1, 0] {
             s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0])?;
             return Err("SOCKS command unsupported".into());
         }
@@ -102,6 +122,7 @@ pub(super) fn receive_request(s: &mut TcpStream) -> Result<Request, StateError> 
         };
         let mut port = [0; 2];
         s.read_exact(&mut port)?;
+        if udp {return Ok(Request::Udp(format!("{host}:{}",u16::from_be_bytes(port)).parse()?))}
         return Ok(Request::Connect(
             format!("{host}:{}", u16::from_be_bytes(port)),
             true,
@@ -316,6 +337,7 @@ impl Proxy {
         let request = receive_request(&mut local)?;
         let (dest, socks) = match request {
             Request::Connect(d, s) => (d, s),
+            Request::Udp(_) => return Err("unsupported SOCKS command".into()),
             Request::Status | Request::Pac => {
                 let (ty, body) = if matches!(request, Request::Status) {
                     ("application/json", self.status().to_string())
@@ -546,6 +568,18 @@ fn network_slots(settings:&Settings)->Vec<NetworkSlot>{
             Some(Endpoint{url,route,session,slot:Some(id.clone())})
         }).collect();
         let secrets=read("connector-login").unwrap_or(Value::Null);
+        // A missing managed sidecar leaves manual SSH alone; an unreadable
+        // explicitly managed sidecar cannot silently enable password fallback.
+        let managed_ssh = match slot.side("connector-managed-ssh").try_exists() {
+            Ok(false) => Some(Value::Null),
+            Ok(true) => read("connector-managed-ssh").filter(Value::is_object),
+            Err(_) => None,
+        };
+        let managed_https = match slot.side("connector-managed-https").try_exists() {
+            Ok(false) => Some(Value::Null),
+            Ok(true) => read("connector-managed-https").filter(Value::is_object),
+            Err(_) => None,
+        };
         let gate=Arc::new(connector::SlotGate::new(slot.side("installed-gpf")));
         let peers=d["connections"].as_array()?.iter().take(24).filter_map(|row|{
             let kind=row["kind"].as_str()?;let address=row["address"].as_str()?;
@@ -558,11 +592,28 @@ fn network_slots(settings:&Settings)->Vec<NetworkSlot>{
             }else{
                 return None
             };
-            let login:connector::Login=serde_json::from_value(secrets[address].clone()).unwrap_or_default();
-            #[cfg(windows)]
-            let login=connector::Login{password:crate::settings::windows::decode(&login.password).ok()?,..login};
+            let ssh = if kind == "ssh" { managed_ssh.as_ref()?.get(address) } else { None };
+            let https = if kind == "https" { managed_https.as_ref()?.get(address) } else { None };
+            let login = if ssh.is_some() || https.is_some() {
+                connector::Login::default()
+            } else {
+                let login:connector::Login=serde_json::from_value(secrets[address].clone()).unwrap_or_default();
+                #[cfg(windows)]
+                let login=connector::Login{password:crate::settings::windows::decode(&login.password).ok()?,..login};
+                login
+            };
             let mut peer=connector::Peer::new(&id,kind,address,login).ok()?;
-            peer.wire=wire;peer.gate=Some(gate.clone());Some(peer)
+            peer.wire=wire;
+            if let Some(managed) = ssh {
+                peer.use_managed_ssh(serde_json::from_value(managed.clone()).ok()?).ok()?;
+            }
+            if let Some(managed) = https {
+                peer.use_managed_https(
+                    serde_json::from_value(managed.clone()).ok()?,
+                    &settings.side("installation-key.json"),
+                ).ok()?;
+            }
+            peer.gate=Some(gate.clone());Some(peer)
         }).collect();
         Some(NetworkSlot{id,guest,endpoints,peers,gate})
     }).take(16).collect()

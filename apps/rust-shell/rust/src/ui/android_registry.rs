@@ -1,4 +1,4 @@
-use super::registry::{Operation, Subscription};
+use super::registry::{Operation, RegistryView, Subscription};
 use super::*;
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use serde::Deserialize;
@@ -9,12 +9,18 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Default)]
 pub(super) struct Login {
     origin: String,
     key: String,
     saved_origins: Option<Vec<String>>,
     pub(super) session: Option<Access>,
+    auto_resume: AutoResume,
+}
+
+enum AutoResume {
+    Unchecked,
+    Pending(std::sync::mpsc::Receiver<(Access, Result<Subscription, &'static str>)>),
+    Done,
 }
 
 #[derive(Clone)]
@@ -36,28 +42,55 @@ struct LegacySession {
     expires_at: u64,
 }
 
-fn legacy_sessions(directory: Option<&Path>) -> BTreeMap<String, LegacySession> {
-    let read = || -> Option<LegacyStore> {
-        let file = std::fs::File::open(directory?.join("garlic/client.sessions.json")).ok()?;
-        if file.metadata().ok()?.len() > 1024 * 1024 {
-            return None;
-        }
-        serde_json::from_reader(file.take(1024 * 1024 + 1)).ok()
-    };
-    let Some(mut store) = read().filter(|s| s.version == 1) else {
-        return BTreeMap::new();
-    };
-    let now = SystemTime::now()
+fn read_legacy_store(directory: Option<&Path>) -> Option<LegacyStore> {
+    let file = std::fs::File::open(directory?.join("garlic/client.sessions.json")).ok()?;
+    if file.metadata().ok()?.len() > 1024 * 1024 {
+        return None;
+    }
+    let store: LegacyStore = serde_json::from_reader(file.take(1024 * 1024 + 1)).ok()?;
+    (store.version == 1).then_some(store)
+}
+
+fn unix_time() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    store.entries.retain(|url, s| {
-        trusted_origin(url).is_ok()
-            && s.expires_at > now
-            && !s.token.is_empty()
-            && s.token.len() <= 16_384
-    });
-    store.entries
+        .as_secs()
+}
+
+fn valid_legacy(origin: &str, session: &LegacySession, now: u64) -> bool {
+    trusted_origin(origin).is_ok()
+        && session.expires_at > now
+        && !session.token.is_empty()
+        && session.token.len() <= 16_384
+}
+
+fn legacy_sessions(directory: Option<&Path>) -> BTreeMap<String, LegacySession> {
+    let mut entries = read_legacy_store(directory).map(|s| s.entries).unwrap_or_default();
+    let now = unix_time();
+    entries.retain(|url, session| valid_legacy(url, session, now));
+    entries
+}
+
+fn sole_legacy(
+    entries: BTreeMap<String, LegacySession>,
+    now: u64,
+) -> Option<(String, LegacySession)> {
+    // Don't infer which account was active merely because another one expired.
+    if entries.len() != 1 {
+        return None;
+    }
+    entries.into_iter().next().filter(|(url, session)| valid_legacy(url, session, now))
+}
+
+fn legacy_access(origin: &str, session: LegacySession, directory: Option<&Path>)
+    -> Result<Access, &'static str>
+{
+    Ok(Access {
+        origin: trusted_origin(origin)?,
+        key: Some(session.token),
+        ca: directory.map(|p| p.join("registry-ca.pem")),
+    })
 }
 
 fn trusted_origin(text: &str) -> Result<Url, &'static str> {
@@ -73,6 +106,12 @@ fn trusted_origin(text: &str) -> Result<Url, &'static str> {
         return Err("Введите HTTPS-адрес сервера без пути.");
     }
     Ok(url)
+}
+
+impl Default for Login {
+    fn default() -> Self {
+        Self { origin:"https://s1.cs2u.ru:8443".into(), key:String::new(),saved_origins:None,session:None,auto_resume:AutoResume::Unchecked }
+    }
 }
 
 impl Login {
@@ -102,11 +141,7 @@ impl Login {
                     let saved = legacy_sessions(directory)
                         .remove(origin)
                         .ok_or("Срок сохранённого входа истёк.")?;
-                    self.session = Some(Access {
-                        origin: trusted_origin(origin)?,
-                        key: Some(saved.token),
-                        ca: directory.map(|p| p.join("registry-ca.pem")),
-                    });
+                    self.session = Some(legacy_access(origin, saved, directory)?);
                     return Ok(true);
                 }
             }
@@ -152,6 +187,7 @@ impl Login {
 }
 
 impl Access {
+    pub(super) fn tunnel_login(&self) -> Option<(&str,&str)> {Some((self.origin.as_str(),self.key.as_deref()?))}
     pub(super) fn can_manage(&self) -> bool {
         self.key.is_some()
     }
@@ -172,7 +208,7 @@ impl Access {
                         .map_err(|_| "Не удалось прочитать сертификат сервера.")?;
                     builder = builder.add_root_certificate(ca);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => { builder=builder.add_root_certificate(reqwest::Certificate::from_pem(include_bytes!("../../assets/garlic-ca.pem")).map_err(|_| "Ошибка сертификата Garlic.")?); },
                 Err(_) => return Err("Не удалось прочитать сертификат сервера."),
             }
         }
@@ -270,5 +306,74 @@ impl Access {
             }
         }
         serde_json::from_value(live).map_err(|_| "Сервер вернул неизвестный формат подписки.")
+    }
+}
+
+impl Demo {
+    pub(super) fn tick_android_resume(&mut self, ctx: &Context) {
+        use std::sync::mpsc::{channel, TryRecvError};
+        let state = std::mem::replace(&mut self.mobile_login.auto_resume, AutoResume::Done);
+        if self.flag("signedOut") || self.mobile_login.session.is_some() {
+            return;
+        }
+        match state {
+            AutoResume::Unchecked => {
+                let directory = self.config.as_deref();
+                let Some(store) = read_legacy_store(directory) else { return };
+                let Some((origin, old)) = sole_legacy(store.entries, unix_time()) else { return };
+                let Ok(access) = legacy_access(&origin, old, directory) else { return };
+                let (send, receive) = channel();
+                let app = self.android_app.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = access.request(Operation::Read, &app);
+                    let _ = send.send((access, result));
+                    ctx.request_repaint();
+                });
+                self.mobile_login.auto_resume = AutoResume::Pending(receive);
+            }
+            AutoResume::Pending(receive) => match receive.try_recv() {
+                Ok((access, Ok(subscription))) => {
+                    self.mobile_login.session = Some(access);
+                    self.registry = RegistryView::Ready(subscription);
+                }
+                Ok((_, Err(error))) => self.notice = Some(error.into()),
+                Err(TryRecvError::Disconnected) => {
+                    self.notice = Some("Не удалось восстановить подписку автоматически.".into());
+                }
+                Err(TryRecvError::Empty) => {
+                    self.mobile_login.auto_resume = AutoResume::Pending(receive);
+                }
+            },
+            AutoResume::Done => (),
+        }
+    }
+}
+
+impl Login {
+    pub(super) fn reset_after_profile_change(&mut self) {
+        *self = Self { auto_resume: AutoResume::Done, ..Self::default() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(origin: &str, expires_at: u64) -> (String, LegacySession) {
+        (origin.into(), LegacySession { token: "synthetic-token".into(), expires_at })
+    }
+
+    #[test]
+    fn auto_resume_requires_exactly_one_valid_legacy_entry() {
+        let expected = "https://fixture.invalid/";
+        assert_eq!(
+            sole_legacy([saved(expected, 11)].into(), 10).map(|(origin, _)| origin),
+            Some(expected.into())
+        );
+        assert!(sole_legacy(BTreeMap::new(), 10).is_none());
+        assert!(sole_legacy([saved(expected, 10)].into(), 10).is_none());
+        assert!(sole_legacy([saved("http://fixture.invalid/", 11)].into(), 10).is_none());
+        assert!(sole_legacy([saved(expected, 11), saved("https://another.invalid/", 9)].into(), 10).is_none());
     }
 }

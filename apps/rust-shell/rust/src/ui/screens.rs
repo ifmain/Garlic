@@ -59,16 +59,6 @@ impl Demo {
             Page::Split => self.split(ui),
             Page::Settings => self.settings(ui),
         }
-        if compact && self.page == Page::Vpn {
-            ui.add_space(8.0);
-            label(
-                ui,
-                "Демо · сеть устройства не меняется",
-                12.0,
-                p.muted,
-                false,
-            );
-        }
     }
 
     fn vpn(&mut self, ui: &mut Ui, compact: bool) {
@@ -139,12 +129,17 @@ impl Demo {
                 draw_icon(ui.painter(), tile.center(), "power", 26.0, p.muted);
             }
             ui.add_space(5.0);
+            #[cfg(not(any(windows,target_os="android")))]
             let title = match (connected, compact) {
                 (true, true) => "VPN подключён",
                 (false, true) => "VPN отключён",
                 (true, false) => "Подключено",
                 (false, false) => "Не подключено",
             };
+            #[cfg(windows)]
+            let title=self.connection.status();
+            #[cfg(target_os="android")]
+            let title=match self.mobile_status(){1=>"Разрешение Android",2=>"Подключение…",3=>"Подключено",4=>"Отключение…",-1=>"Сбой подключения",_=>"Не подключено"};
             label(ui, title, if compact { 32.0 } else { 28.0 }, p.text, true);
             label(
                 ui,
@@ -159,30 +154,39 @@ impl Demo {
                 p.muted,
                 false,
             );
-            if connected && self.flag("statistics") {
-                label(ui, "↓ 0,0 КБ/с     ↑ 0,0 КБ/с", 13.0, p.muted, false);
-            }
             ui.add_space(8.0);
             let action = if connected {
                 "Отключить"
             } else {
                 "Подключить"
             };
+            #[cfg(windows)]
+            let action=if self.connection.running() {"Отключить"} else {action};
+            #[cfg(target_os="android")]
+            let action=if self.mobile_status()>0 {"Отключить"}else{action};
             let width = if compact {
                 ui.available_width()
             } else {
                 ui.available_width().min(174.0)
             };
-            if ui
+            let response = ui
                 .add(
                     Button::new(RichText::new(action).strong().color(p.on_accent))
                         .fill(p.accent)
                         .stroke(Stroke::NONE)
                         .corner_radius(24)
                         .min_size(vec2(width, 44.0)),
-                )
-                .clicked()
-            {
+                );
+            #[cfg(all(windows,debug_assertions))]
+            if let Some(path)=std::env::var_os("GARLIC_UI_TRACE") {
+                if ui.input(|i|i.pointer.any_pressed()||i.pointer.any_released()) {
+                    use std::io::Write;
+                    if let Ok(mut log)=std::fs::OpenOptions::new().append(true).create(true).open(path) {
+                        let _=writeln!(log,"pointer={:?} button={:?} hover={} clicked={} enabled={}",ui.input(|i|i.pointer.interact_pos()),response.rect,response.hovered(),response.clicked(),response.enabled());
+                    }
+                }
+            }
+            if response.clicked() {
                 self.command("connect", "", &[]);
             }
             ui.add_space(14.0);
@@ -225,6 +229,15 @@ impl Demo {
     }
 
     fn route_details(&self) -> String {
+        #[cfg(windows)]
+        if let Some(host)=self.connection.host.as_ref(){return format!("TrustTunnel · {host}")}
+        #[cfg(target_os="android")]
+        if self.mobile_status()==3 {
+            if let Some((origin,_))=self.mobile_login.session.as_ref().and_then(|s|s.tunnel_login()){
+                return format!("TrustTunnel · {}",origin.trim_end_matches('/'));
+            }
+            return "TrustTunnel".into();
+        }
         for row in entries(&self.state["routes"]) {
             if s(&row[0]) == self.text("engine") {
                 for node in entries(&row[3]) {
@@ -938,6 +951,8 @@ impl Demo {
                 }
             }
         });
+        #[cfg(target_os = "android")]
+        self.android_reserve_settings(ui);
     }
 
     fn profiles(&mut self, ui: &mut Ui) {
@@ -1059,7 +1074,7 @@ impl Demo {
     fn export_log(&mut self) {
         let result = (|| {
             let data = self.session.request("/api/log", None)?;
-            let mut output = String::from("Garlic Demo · журнал\n");
+            let mut output = String::from("Garlic · журнал\n");
             for row in entries(&data["journal"]) {
                 output.push_str(&format!(
                     "{} UTC · {}\n",
@@ -1145,7 +1160,7 @@ pub(super) fn section(ui: &mut Ui, p: Palette, title: &str) -> Response {
     label(ui, title, 18.0, p.text, true)
 }
 
-fn framed<R>(
+pub(super) fn framed<R>(
     ui: &mut Ui,
     p: Palette,
     tinted: bool,

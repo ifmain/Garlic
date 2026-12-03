@@ -22,7 +22,7 @@ impl Tray {
         items.append_items(&[&open, &quit])?;
         let tray = TrayIconBuilder::new()
             .with_icon(icon)
-            .with_tooltip("Garlic Demo")
+            .with_tooltip("Garlic")
             .with_menu(Box::new(items))
             .with_menu_on_left_click(false)
             .build()?;

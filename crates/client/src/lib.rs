@@ -236,3 +236,9 @@ fn run_update(settings: &Settings, ui: bool, args: &[&str]) -> Result<Value, Sta
         _ => Err("expected select, stage, or confirm with a sequence".into()),
     }
 }
+#[cfg(target_os = "android")]
+pub use trusttunnel::mobile::{run as run_android_trusttunnel, run_with_reserve as run_android_trusttunnel_with_reserve};
+#[cfg(target_os = "android")]
+pub use proxy::{AndroidHttpsReserve, AndroidReserveApproval, ProtectSocket, ANDROID_RESERVE_APPROVAL_FILE};
+#[cfg(target_os = "android")]
+pub use proxy::{AndroidReserveSigner, ReserveProofChallenge, SignedReserveProof};

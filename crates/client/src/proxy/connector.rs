@@ -5,9 +5,12 @@ use std::sync::OnceLock;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream as Socket;
 
-trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+#[path = "managed_https.rs"]
+pub(super) mod managed_https;
+
+pub(crate) trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
-type Stream = Box<dyn Duplex>;
+pub(crate) type Stream = Box<dyn Duplex>;
 pub(super) fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -26,6 +29,70 @@ pub(super) struct Login {
     pub pin: String,
 }
 
+/// Public metadata only. The client never imports or stores a private SSH key.
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ManagedSshLogin {
+    user: String,
+    host_fingerprint: String,
+    identity_fingerprint: String,
+}
+fn sha256_fingerprint(value: &str) -> bool {
+    use russh::keys::ssh_key::Fingerprint;
+    value.len() == 50 && matches!(value.parse::<Fingerprint>(), Ok(Fingerprint::Sha256(_)))
+}
+
+impl ManagedSshLogin {
+    fn valid(&self) -> bool {
+        !self.user.is_empty() && self.user.len() <= 255
+            && self.user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            && sha256_fingerprint(&self.host_fingerprint)
+            && sha256_fingerprint(&self.identity_fingerprint)
+    }
+
+    async fn authenticate(&self, ssh: &mut russh::client::Handle<Pin>) -> Result<bool, StateError> {
+        #[cfg(any(windows, all(unix, not(target_os = "android"))))]
+        {
+            use russh::keys::agent::client::AgentClient;
+            #[cfg(windows)]
+            let agent = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await?;
+            #[cfg(all(unix, not(target_os = "android")))]
+            let agent = AgentClient::connect_env().await?;
+            self.authenticate_with_agent(ssh, agent).await
+        }
+        #[cfg(not(any(windows, all(unix, not(target_os = "android")))))]
+        {
+            let _ = ssh;
+            Err("managed SSH key agent unavailable on this platform".into())
+        }
+    }
+
+    #[cfg(any(windows, all(unix, not(target_os = "android"))))]
+    async fn authenticate_with_agent<S: AsyncRead + AsyncWrite + Unpin + Send>(
+        &self,
+        ssh: &mut russh::client::Handle<Pin>,
+        mut agent: russh::keys::agent::client::AgentClient<S>,
+    ) -> Result<bool, StateError> {
+        use russh::keys::agent::AgentIdentity;
+        // Bind to the already pinned peer when supported. An agent that enforces
+        // destination constraints still refuses to sign if it cannot bind.
+        if let Some(binding) = ssh.agent_session_binding() {
+            if let Err(e) = agent.bind_session(binding, false).await {
+                if !matches!(e, russh::keys::Error::AgentFailure) {
+                    return Err(e.into());
+                }
+            }
+        }
+        let key = agent.request_identities().await?.into_iter().find_map(|identity| match identity {
+            AgentIdentity::PublicKey { key, .. }
+                if key.algorithm() == russh::keys::Algorithm::Ed25519
+                    && key.fingerprint(russh::keys::HashAlg::Sha256).to_string() == self.identity_fingerprint => Some(key),
+            _ => None,
+        }).ok_or("managed SSH key absent from local key agent")?;
+        Ok(ssh.authenticate_publickey_with(self.user.clone(), key, None, &mut agent).await?.success())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Peer {
     pub slot: String,
@@ -34,6 +101,8 @@ pub(super) struct Peer {
     pub host: String,
     pub port: u16,
     pub login: Login,
+    managed_ssh: Option<ManagedSshLogin>,
+    managed_https: Option<Arc<managed_https::ManagedHttps>>,
     pub wire: Option<(release_cache::guest::Guest, String)>,
     pub gate: Option<std::sync::Arc<SlotGate>>,
 }
@@ -75,10 +144,43 @@ impl Peer {
             host,
             port,
             login,
+            managed_ssh: None,
+            managed_https: None,
             wire: None,
             gate: None,
         })
     }
+    pub fn use_managed_ssh(&mut self, login: ManagedSshLogin) -> Result<(), StateError> {
+        if self.kind != "ssh" || !login.valid()
+            || self.wire.as_ref().map(|(_, layer)| layer.as_str()) != Some("ssh")
+        {
+            return Err("invalid managed SSH connector identity".into());
+        }
+        self.managed_ssh = Some(login);
+        Ok(())
+    }
+
+    pub(super) fn use_managed_https(
+        &mut self,
+        metadata: managed_https::Metadata,
+        installation_key: &std::path::Path,
+    ) -> Result<(), StateError> {
+        if self.kind != "https"
+            || self.wire.as_ref().map(|(_, layer)| layer.as_str()) != Some("tls")
+        {
+            return Err("managed HTTPS needs an installed HTTPS/TLS connector".into());
+        }
+        self.managed_https = Some(Arc::new(managed_https::ManagedHttps::new(
+            &self.address, metadata, installation_key,
+        )?));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn https_config(&self) -> Option<Arc<managed_https::ManagedHttps>> {
+        self.managed_https.clone()
+    }
+
     async fn stream(&self, dest: &str) -> Result<Stream, StateError> {
         let (h, p) = dest.rsplit_once(':').ok_or("destination requires port")?;
         let host = h.trim_matches(['[', ']']);
@@ -92,24 +194,35 @@ impl Peer {
         if !self.enabled() {
             return Err("plugin disabled".into());
         }
+        if let Some(managed) = &self.managed_https {
+            let remote = managed.connect(dest).await?;
+            // Native CONNECT credentials must never pass through a WASM guest.
+            return Ok(monitor_gate(self.gate.clone(), remote));
+        }
         let sock = Socket::connect((self.host.as_str(), self.port)).await?;
         sock.set_nodelay(true)?;
         let layer = self.wire.as_ref().map(|(_, layer)| layer.as_str());
         if layer == Some("ssh") {
-            if !self.login.pin.starts_with("SHA256:") || self.login.user.is_empty() {
+            let (user, pin) = self.managed_ssh.as_ref()
+                .map(|m| (m.user.as_str(), m.host_fingerprint.as_str()))
+                .unwrap_or((&self.login.user, &self.login.pin));
+            if !pin.starts_with("SHA256:") || user.is_empty() {
                 return Err("SSH username and SHA256 host fingerprint required".into());
             }
             let mut ssh = russh::client::connect_stream(
                 Default::default(),
                 sock,
-                Pin(self.login.pin.clone()),
+                Pin(pin.to_owned()),
             )
             .await?;
-            if !ssh
-                .authenticate_password(self.login.user.clone(), self.login.password.clone())
-                .await?
-                .success()
-            {
+            let accepted = if let Some(managed) = &self.managed_ssh {
+                // In managed mode do not fall back to a manual password, including on rejection.
+                managed.authenticate(&mut ssh).await?
+            } else {
+                ssh.authenticate_password(self.login.user.clone(), self.login.password.clone())
+                    .await?.success()
+            };
+            if !accepted {
                 return Err("SSH authentication rejected".into());
             }
             let ch = ssh
@@ -137,8 +250,8 @@ impl Peer {
         } else {
             self.login.password.as_str()
         };
-        let context =
-            [self.kind.as_str(), dest, self.login.user.as_str(), password].join("\0") + "\0";
+        let user = self.managed_ssh.as_ref().map(|m| m.user.as_str()).unwrap_or(&self.login.user);
+        let context = [self.kind.as_str(), dest, user, password].join("\0") + "\0";
         let (mut ready, hello) = vm.event(0, context.as_bytes())?;
         remote.write_all(&hello).await?;
         for _ in 0..8192 {
@@ -298,6 +411,26 @@ impl Opened {
 }
 
 // A dropped stream must also release its per-connection VM and upstream socket.
+fn monitor_gate(gate: Option<Arc<SlotGate>>, remote: Stream) -> Stream {
+    monitor_slot(move || gate.as_ref().is_some_and(|g| g.enabled()), remote)
+}
+
+pub(super) fn monitor_slot(active: impl Fn() -> bool + Send + 'static, mut remote: Stream) -> Stream {
+    let (app, mut relay) = tokio::io::duplex(32768);
+    let task = tokio::spawn(async move {
+        let revoked = async move {
+            while active() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        tokio::select! {
+            _ = revoked => {},
+            _ = tokio::io::copy_bidirectional(&mut relay, &mut remote) => {},
+        }
+    });
+    Box::new(GuestStream(app, task.abort_handle()))
+}
+
 struct GuestStream(tokio::io::DuplexStream, tokio::task::AbortHandle);
 impl Drop for GuestStream {
     fn drop(&mut self) {
@@ -336,7 +469,7 @@ impl AsyncWrite for GuestStream {
 }
 pub(super) struct SlotGate {
     path: std::path::PathBuf,
-    cached: std::sync::Mutex<Option<(Instant, bool)>>,
+    cached: std::sync::Mutex<Option<(Instant, Value)>>,
 }
 impl SlotGate {
     pub fn new(path: std::path::PathBuf) -> Self {
@@ -346,17 +479,30 @@ impl SlotGate {
         }
     }
     pub(super) fn enabled(&self) -> bool {
+        self.check(|v| v["enabled"] == true)
+    }
+    #[cfg(any(windows, test))]
+    pub(super) fn allows_https(&self, address: &str) -> bool {
+        self.check(|v| v["enabled"] == true && v["connections"].as_array().is_some_and(|rows|
+            rows.iter().take(24).any(|r| r["kind"] == "https" && r["address"] == address)))
+    }
+    fn check(&self, predicate: impl FnOnce(&Value) -> bool) -> bool {
         let mut cache = self.cached.lock().unwrap();
-        if let Some((at, on)) = *cache {
+        if let Some((at, doc)) = cache.as_ref() {
             if at.elapsed() < Duration::from_millis(200) {
-                return on;
+                return predicate(doc);
             }
         }
-        let on = std::fs::File::open(&self.path)
+        let doc = std::fs::File::open(&self.path)
             .ok()
             .and_then(|f| serde_json::from_reader::<_, Value>(std::io::Read::take(f, 16385)).ok())
-            .is_some_and(|v| v["enabled"] == true);
-        *cache = Some((Instant::now(), on));
-        on
+            .unwrap_or(Value::Null);
+        let accepted = predicate(&doc);
+        *cache = Some((Instant::now(), doc));
+        accepted
     }
 }
+
+#[cfg(all(test, unix, not(target_os = "android")))]
+#[path = "managed_ssh_tests.rs"]
+mod managed_ssh_tests;

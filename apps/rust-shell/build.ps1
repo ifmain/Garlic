@@ -1,11 +1,19 @@
 param(
     [ValidateSet('all','windows','android')][string]$Platform = 'all',
     [string]$CoreSource = (Join-Path $PSScriptRoot '../..'),
+    [ValidateSet('universal','x86_64')][string]$AndroidAbi = 'universal',
+    [string]$AndroidTargetDir = (Join-Path $PSScriptRoot 'rust/target/android'),
+    [string]$WindowsCoreTargetDir = (Join-Path $PSScriptRoot '../../.toolchains/garlic-clean-check/target/win'),
     [switch]$SkipCompile,
-    [switch]$AndroidPrerelease
+    [Alias("Prerelease")][switch]$AndroidPrerelease,
+    [switch]$AndroidUpgradeCandidate
 )
 
 $ErrorActionPreference = 'Stop'
+if ($AndroidUpgradeCandidate) {
+    if ($Platform -ne 'android') { throw 'Upgrade candidate requires -Platform android' }
+    $AndroidPrerelease = $true
+}
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 if (Test-Path (Join-Path $repo '.toolchains/activate.ps1')) { . (Join-Path $repo '.toolchains/activate.ps1') }
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
@@ -23,16 +31,16 @@ function Run([string]$Program, [string[]]$Arguments) {
 try {
     if ($Platform -in 'all','windows') {
         if (!$SkipCompile) { Run 'cargo' @('build','--release','--bins','--locked','--manifest-path',$manifest) }
-        $package = Join-Path $scratch 'GarlicDemo'
+        $directoryName=if($AndroidPrerelease){'Garlic'}else{'GarlicDemo'}
+        $package=Join-Path $scratch $directoryName
         New-Item -ItemType Directory -Path $package | Out-Null
         foreach ($binary in 'GarlicDemo.exe','GarlicManager.exe') {
             Copy-Item -LiteralPath (Join-Path $rust "target/release/$binary") -Destination $package
         }
         $coreManifest = Join-Path $CoreSource 'Cargo.toml'
-        $coreTarget = Join-Path $repo '.toolchains/garlic-clean-check/target/win'
-        if (!$SkipCompile) {
-            Run 'cargo' @('build','--release','--locked','--manifest-path',$coreManifest,'--target','x86_64-pc-windows-gnullvm','--target-dir',$coreTarget,'-p','garlic-client','--bin','garlic-internal-network')
-        }
+        $coreTarget = $WindowsCoreTargetDir
+        # Resolve the feature set even when reusing builds; Cargo checks its cache.
+        Run 'cargo' @('build','--release','--locked','--manifest-path',$coreManifest,'--target','x86_64-pc-windows-gnullvm','--target-dir',$coreTarget,'-p','garlic-client','--features','alpha','--bin','garlic-internal-network')
         Copy-Item -LiteralPath (Join-Path $coreTarget 'x86_64-pc-windows-gnullvm/release/garlic-internal-network.exe') -Destination $package
         $registryManifest = Join-Path $rust 'registry/Cargo.toml'
         if (!$SkipCompile) {
@@ -42,9 +50,14 @@ try {
         $runtime = Join-Path $CoreSource 'apps/windows/runtime'
         Copy-Item (Join-Path $runtime 'wintun.dll'),(Join-Path $runtime 'vcruntime140.dll') -Destination $package
         Copy-Item (Join-Path $runtime 'assets/licenses') -Destination (Join-Path $package 'licenses') -Recurse
-        $zip = Join-Path $scratch 'Garlic-Demo-Windows-x64.zip'
+        $windowsName='Garlic-Demo-Windows-x64.zip'
+        if($AndroidPrerelease){
+            Rename-Item -LiteralPath (Join-Path $package 'GarlicDemo.exe') -NewName 'Garlic.exe'
+            $windowsName='Garlic-0.9.24-alpha-Windows-x64.zip'
+        }
+        $zip=Join-Path $scratch $windowsName
         Compress-Archive -LiteralPath $package -DestinationPath $zip -CompressionLevel Optimal
-        Move-Item -LiteralPath $zip -Destination (Join-Path $destination 'Garlic-Demo-Windows-x64.zip') -Force
+        Move-Item -LiteralPath $zip -Destination (Join-Path $destination $windowsName) -Force
     }
     if ($Platform -in 'all','android') {
         $androidTools = Join-Path $env:ANDROID_HOME 'build-tools/35.0.0'
@@ -59,11 +72,15 @@ try {
         $env:AR_aarch64_linux_android = Join-Path $ndk 'llvm-ar.exe'
         $env:AR_armv7_linux_androideabi = $env:AR_aarch64_linux_android
         $env:AR_x86_64_linux_android = $env:AR_aarch64_linux_android
-        $env:CARGO_TARGET_DIR = Join-Path $rust 'target/android'
+        $env:CARGO_TARGET_DIR = $AndroidTargetDir
         $androidTargets = [ordered]@{
             'arm64-v8a' = 'aarch64-linux-android'
             'armeabi-v7a' = 'armv7-linux-androideabi'
             'x86_64' = 'x86_64-linux-android'
+        }
+        if ($AndroidAbi -eq 'x86_64') {
+            if ($AndroidPrerelease) {throw 'Prerelease requires all supported ABIs'}
+            $androidTargets = [ordered]@{'x86_64'='x86_64-linux-android'}
         }
         foreach ($target in $androidTargets.Values) {
             if (!$SkipCompile) { Run 'cargo' @('build','--release','--lib','--locked','--target',$target,'--manifest-path',$manifest) }
@@ -84,20 +101,35 @@ try {
             $keystore = $env:GARLIC_ANDROID_KEYSTORE
             if (!$keystore) { throw 'Set GARLIC_ANDROID_KEYSTORE to the release signing key path' }
             $signing = @('--ks-pass','env:GARLIC_ANDROID_STORE_PASSWORD')
-            $packageName = 'Garlic-0.9.23-alpha-Android.apk'
+            $packageName = 'Garlic-0.9.24-alpha-Android.apk'
             [xml]$xml = Get-Content -Raw -LiteralPath $androidManifest
             $androidNs = 'http://schemas.android.com/apk/res/android'
-            $xml.DocumentElement.SetAttribute('package','ru.ifmain.garlic.preview')
-            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'46') | Out-Null
-            $xml.DocumentElement.SetAttribute('versionName',$androidNs,'0.9.23-alpha') | Out-Null
-            $xml.DocumentElement.application.SetAttribute('label',$androidNs,'Garlic Preview') | Out-Null
+            $applicationId = 'ru.ifmain.garlic.preview'
+            $appLabel = 'Garlic Preview'
+            if ($AndroidUpgradeCandidate) {
+                $applicationId = 'ru.ifmain.garlic'
+                $appLabel = 'Garlic'
+                $packageName = 'Garlic-0.9.24-alpha-Android-Upgrade.apk'
+            }
+            $xml.DocumentElement.SetAttribute('package',$applicationId)
+            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'47') | Out-Null
+            $xml.DocumentElement.SetAttribute('versionName',$androidNs,$(if ($AndroidUpgradeCandidate) { '0.9.24' } else { '0.9.24-alpha' })) | Out-Null
+            $xml.DocumentElement.application.SetAttribute('label',$androidNs,$appLabel) | Out-Null
             $androidManifest = Join-Path $scratch 'AndroidManifest.xml'
             $xml.Save($androidManifest)
         }
         Run (Join-Path $androidTools 'aapt2.exe') @('link','-o',$unsigned,'-I',$androidPlatform,
             '--manifest',$androidManifest,$compiledResources)
+        $classes=Join-Path $scratch 'classes'
+        $dex=Join-Path $scratch 'dex'
+        New-Item -ItemType Directory -Path $classes,$dex |Out-Null
+        $sources=@(Get-ChildItem (Join-Path $rust 'java') -Recurse -Filter '*.java' | ForEach-Object FullName)
+        Run (Join-Path $env:JAVA_HOME 'bin/javac.exe') (@('-encoding','UTF-8','--release','8','-classpath',$androidPlatform,'-d',$classes)+$sources)
+        $classfiles=@(Get-ChildItem $classes -Recurse -Filter '*.class' | ForEach-Object FullName)
+        Run (Join-Path $androidTools 'd8.bat') (@('--release','--min-api','26','--lib',$androidPlatform,'--output',$dex)+$classfiles)
         $archive = [IO.Compression.ZipFile]::Open($unsigned, [IO.Compression.ZipArchiveMode]::Update)
         try {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path $dex 'classes.dex'),'classes.dex') | Out-Null
             foreach ($abi in $androidTargets.Keys) {
                 $library = Join-Path $env:CARGO_TARGET_DIR "$($androidTargets[$abi])/release/libgarlic_demo.so"
                 [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $library,
@@ -115,17 +147,20 @@ try {
         }
         $archive = [IO.Compression.ZipFile]::OpenRead($apk)
         try {
-            if ($archive.Entries.Where({ $_.FullName -match '\.(dex|jar|html|js|css)$' }).Count) {
-                throw 'Unexpected JVM or browser assets in the APK'
+            if ($null -eq $archive.GetEntry('classes.dex') -or $archive.Entries.Where({ $_.FullName -match '\.(jar|html|js|css)$' }).Count) {
+                throw 'Missing VPN service bytecode or unexpected assets in the APK'
             }
             foreach ($abi in $androidTargets.Keys) {
                 if ($null -eq $archive.GetEntry("lib/$abi/libgarlic_demo.so")) { throw "Missing ABI $abi" }
             }
         } finally { $archive.Dispose() }
         Move-Item -LiteralPath $apk -Destination (Join-Path $destination $packageName) -Force
+        if ($AndroidPrerelease -and $AndroidUpgradeCandidate) {
+            Copy-Item -LiteralPath (Join-Path $destination $packageName) -Destination (Join-Path $destination 'garlic-alpha.apk') -Force
+        }
     }
     $built = @(
-        if ($Platform -in 'all','windows') { 'Garlic-Demo-Windows-x64.zip' }
+        if ($Platform -in 'all','windows') { $windowsName }
         if ($Platform -in 'all','android') { $packageName }
     )
     $built | ForEach-Object { Get-Item -LiteralPath (Join-Path $destination $_) } | Select-Object Name,Length

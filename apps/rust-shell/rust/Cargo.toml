@@ -16,6 +16,7 @@ qrcode = { version = "0.14.1", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.33.3", default-features = false, features = ["android-native-activity"] }
+garlic-client = { path = "../../../crates/client" }
 winit = { version = "0.30", features = ["android-native-activity"] }
 jni = "0.21"
 ndk = "0.9"
@@ -30,7 +31,7 @@ reqwest = {version = "0.12.28", default-features = false, features = ["blocking"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tray-icon = { version = "0.21", default-features = false }
-windows-sys = { version = "0.60", features = ["Win32_UI_Controls_Dialogs"] }
+windows-sys = { version = "0.60", features = ["Win32_UI_Controls_Dialogs","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 strip = true

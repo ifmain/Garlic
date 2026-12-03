@@ -31,7 +31,7 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CONNECTIONS: usize = 128;
 
 #[derive(Deserialize)]
-pub(super) struct Egress {
+pub(crate) struct Egress {
     ipv4: Option<u32>,
     ipv6: Option<u32>,
     dns: Vec<String>,
@@ -58,7 +58,7 @@ impl Egress {
         Ok(socket)
     }
 
-    async fn tcp(&self, target: SocketAddr) -> io::Result<TcpStream> {
+    pub(crate) async fn tcp(&self, target: SocketAddr) -> io::Result<TcpStream> {
         let socket = self.socket(target, Type::STREAM, Protocol::TCP)?;
         TcpSocket::from_std_stream(socket.into())
             .connect(target)
@@ -211,13 +211,13 @@ pub(super) struct DirectProxy {
 }
 
 impl DirectProxy {
-    pub(super) async fn bind(egress: Egress) -> Result<Self, StateError> {
+    pub(super) async fn bind(egress: impl Into<Arc<Egress>>) -> Result<Self, StateError> {
         let listener = TcpListener::bind(LISTEN)
             .await
             .map_err(|error| format!("direct proxy {LISTEN}: {error}"))?;
         Ok(Self {
             listener,
-            egress: Arc::new(egress),
+            egress: egress.into(),
         })
     }
 
@@ -294,7 +294,7 @@ async fn handle(local: TcpStream, egress: &Egress) -> Result<(), StateError> {
 #[test]
 #[ignore = "requires active Windows VPN routes and a public IP echo URL"]
 fn splits_egress_on_windows() {
-    let egress =
+    let egress: Egress =
         serde_json::from_str(&std::env::var("GARLIC_DIRECT_TEST_EGRESS").unwrap()).unwrap();
     let url = std::env::var("GARLIC_DIRECT_TEST_URL").unwrap();
     let runtime = super::runtime().unwrap();

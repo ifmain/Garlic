@@ -104,3 +104,33 @@ pub(super) fn copy_text(
     }
     result
 }
+
+impl Demo {
+    pub(super) fn vpn_activity<T>(&self, call: impl FnOnce(&mut jni::JNIEnv, &JObject) -> jni::errors::Result<T>) -> jni::errors::Result<T> {
+        let vm = unsafe {JavaVM::from_raw(self.android_app.vm_as_ptr().cast())?};
+        let activity = unsafe {JObject::from_raw(self.android_app.activity_as_ptr().cast())};
+        let mut env=vm.attach_current_thread()?;
+        env.with_local_frame(8,|env|call(env,&activity))
+    }
+    pub(super) fn mobile_status(&self) -> i32 {
+        self.vpn_activity(|env,a|env.call_method(a,"tunnelStatus","()I",&[])?.i()).unwrap_or(-1)
+    }
+    pub(super) fn toggle_mobile(&mut self) -> bool {
+        let status=self.mobile_status();
+        let result=if status>0 {
+            self.vpn_activity(|env,a| env.call_method(a,"disconnectTunnel","()V",&[])?.v())
+        } else if let Some((origin,key))=self.mobile_login.session.as_ref().and_then(|s|s.tunnel_login()){
+            self.vpn_activity(|env,a|{
+                let origin=env.new_string(origin)?;
+                let key=env.new_string(key)?;
+                env.call_method(a,"connectTunnel","(Ljava/lang/String;Ljava/lang/String;)V",&[JValue::Object(&origin),JValue::Object(&key)])?.v()
+            })
+        } else {
+            self.navigate(Page::Subscription);
+            self.notice=Some("Для подключения войдите по ключу подписки.".into());
+            return false
+        };
+        if result.is_err(){self.notice=Some("Не удалось открыть службу подключения Android.".into());}
+        result.is_ok()
+    }
+}

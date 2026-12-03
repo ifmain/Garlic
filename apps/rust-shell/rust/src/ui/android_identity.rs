@@ -1,4 +1,5 @@
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
+use garlic_internal_network::{AndroidReserveSigner, SignedReserveProof};
 use jni::{
     JNIEnv, JavaVM,
     objects::{JByteArray, JObject, JValue},
@@ -8,9 +9,13 @@ use winit::platform::android::activity::AndroidApp;
 use zeroize::Zeroizing;
 
 static INITIALIZE: Mutex<()> = Mutex::new(());
+const INSTALLATION_SIGNING_LABEL: &[u8] = b"Garlic Android installation Ed25519 seed v1\0";
 
 pub(super) fn signing_key(app: &AndroidApp) -> Result<SigningKey, &'static str> {
-    let seed = derive(app, b"Garlic Android installation Ed25519 seed v1\0")?;
+    signing_key_from_seed(derive(app, INSTALLATION_SIGNING_LABEL)?)
+}
+
+fn signing_key_from_seed(seed: Zeroizing<Vec<u8>>) -> Result<SigningKey, &'static str> {
     Ok(SigningKey::from_bytes(
         seed.as_slice()
             .try_into()
@@ -18,26 +23,42 @@ pub(super) fn signing_key(app: &AndroidApp) -> Result<SigningKey, &'static str> 
     ))
 }
 
+/// App-side capability for a selected, approved managed HTTPS slot. It
+/// uses the existing pairing alias only and never creates a new identity.
+/// The core receives neither an export of the AndroidKeyStore key nor a
+/// transient derived seed or Ed25519 private key.
+pub(crate) fn reserve_signer(vm: JavaVM) -> AndroidReserveSigner {
+    AndroidReserveSigner::new(move |challenge| {
+        let key = signing_key_from_seed(derive_with_vm(&vm, INSTALLATION_SIGNING_LABEL, false)?)?;
+        let installation_key = key.verifying_key().to_bytes();
+        let signature = key.try_sign(&challenge.transcript(&installation_key))
+            .map_err(|_| "Android HTTPS reserve signing failed")?.to_bytes();
+        Ok(SignedReserveProof { installation_key, signature })
+    })
+}
+
 pub(super) fn derive(app: &AndroidApp, domain: &[u8]) -> Result<Zeroizing<Vec<u8>>, &'static str> {
-    // All QR and snapshot workers in this process share one installation.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }
+        .map_err(|_| "Android Keystore недоступен.")?;
+    derive_with_vm(&vm, domain, true)
+}
+
+fn derive_with_vm(vm: &JavaVM, domain: &[u8], create: bool) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    // QR, snapshot and reserve workers in this app share one installation.
     let _guard = INITIALIZE
         .lock()
         .map_err(|_| "Ключ устройства недоступен.")?;
-    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }
-        .map_err(|_| "Android Keystore недоступен.")?;
     let mut env = vm
         .attach_current_thread()
         .map_err(|_| "Android Keystore недоступен.")?;
-    let result = env.with_local_frame(32, |env| derive_seed(env, domain));
+    let result = env.with_local_frame(32, |env| derive_seed(env, domain, create));
     if result.is_err() {
         let _ = env.exception_clear();
     }
-    Ok(Zeroizing::new(
-        result.map_err(|_| "Не удалось открыть ключ устройства.")?,
-    ))
+    result.map_err(|_| "Не удалось открыть ключ устройства.")
 }
 
-fn derive_seed(env: &mut JNIEnv, label: &[u8]) -> jni::errors::Result<Vec<u8>> {
+fn derive_seed(env: &mut JNIEnv, label: &[u8], create: bool) -> jni::errors::Result<Zeroizing<Vec<u8>>> {
     let provider = env.new_string("AndroidKeyStore")?;
     let alias = env.new_string("garlic-installation-v1")?;
     let algorithm = env.new_string("HmacSHA256")?;
@@ -64,6 +85,9 @@ fn derive_seed(env: &mut JNIEnv, label: &[u8]) -> jni::errors::Result<Vec<u8>> {
         )?
         .z()?
     {
+        if !create {
+            return Err(jni::errors::Error::NullPtr("existing Android installation key"));
+        }
         let generator = env
             .call_static_method(
                 "javax/crypto/KeyGenerator",
@@ -126,5 +150,13 @@ fn derive_seed(env: &mut JNIEnv, label: &[u8]) -> jni::errors::Result<Vec<u8>> {
     let bytes = env
         .call_method(&mac, "doFinal", "([B)[B", &[JValue::Object(&domain)])?
         .l()?;
-    env.convert_byte_array(JByteArray::from(bytes))
+    let bytes = JByteArray::from(bytes);
+    let result = env.convert_byte_array(&bytes).map(Zeroizing::new);
+    // The original Keystore HMAC key never leaves it. Wipe the derived
+    // bytes in the Java array explicitly and zeroize the transient Rust copy.
+    env.call_static_method(
+        "java/util/Arrays", "fill", "([BB)V",
+        &[JValue::Object(&bytes), JValue::Byte(0)],
+    )?;
+    result
 }

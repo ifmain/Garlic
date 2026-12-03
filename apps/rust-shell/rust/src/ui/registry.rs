@@ -34,6 +34,7 @@ pub(super) enum RegistryView {
 }
 
 pub(super) enum Operation {
+    #[cfg(windows)] Login(String,String),
     Read,
     Revoke(String),
     Approve { name: String, code: String },
@@ -41,6 +42,8 @@ pub(super) enum Operation {
 
 #[derive(Default)]
 pub(super) struct PairingForm {
+    #[cfg(windows)] origin:String,
+    #[cfg(windows)] key:String,
     pub(super) qr: super::pairing_qr::PairingQr,
     name: String,
     code: String,
@@ -52,6 +55,15 @@ fn read_subscription(operation: Operation) -> Result<Subscription, &'static str>
     let path = std::env::current_exe()
         .map_err(|_| "Не удалось определить путь к Garlic.")?
         .with_file_name("garlic-internal-network.exe");
+    if let Operation::Login(origin, key) = &operation {
+        if !origin.starts_with("https://") {return Err("Введите HTTPS-адрес Garlic.")}
+        let mut child=Command::new(&path).args(["connect", origin,"--key-stdin"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .creation_flags(0x08000000).spawn().map_err(|_|"Не удалось запустить Garlic.")?;
+        let sent=child.stdin.take().ok_or("Недоступен ввод ключа.")?.write_all(key.as_bytes());
+        let status=child.wait().map_err(|_|"Не удалось получить ответ Garlic.")?;
+        if sent.is_err() || !status.success(){return Err("Сервер отклонил вход. Проверьте адрес и ключ подписки.")}
+    }
     if let Operation::Approve { name, code } = &operation {
         let mut child = Command::new(&path)
             .args(["subscription", "approve", name, "--code-stdin"])
@@ -301,6 +313,17 @@ impl Demo {
             }
             RegistryView::Failed(message) => {
                 label(ui, *message, 14.0, p.muted, false);
+                #[cfg(windows)]
+                {
+                    if self.pairing_form.origin.is_empty(){self.pairing_form.origin="https://s1.cs2u.ru:8443".into();}
+                    input(ui,p,TextEdit::singleline(&mut self.pairing_form.origin).hint_text("Адрес сервера"));
+                    input(ui,p,TextEdit::singleline(&mut self.pairing_form.key).password(true).hint_text("Ключ подписки"));
+                    if !self.pairing_form.key.is_empty() && button(ui,p,"Войти по ключу",ButtonKind::Primary).clicked(){
+                        let key=std::mem::take(&mut self.pairing_form.key);
+                        self.load_registry(ui.ctx(),Operation::Login(self.pairing_form.origin.clone(),key));
+                        return;
+                    }
+                }
                 #[cfg(target_os = "android")]
                 if ui.button("Ввести другой ключ").clicked() {
                     self.mobile_login.session = None;
