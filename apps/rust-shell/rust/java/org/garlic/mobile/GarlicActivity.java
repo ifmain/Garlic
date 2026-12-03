@@ -116,32 +116,25 @@ public class GarlicActivity extends NativeActivity {
         }
     }
     private volatile long barOverlap;
-    private static android.view.View surface(android.view.View view) {
-        if (view instanceof android.view.SurfaceView) return view;
-        if (view instanceof android.view.ViewGroup) {
-            android.view.ViewGroup group=(android.view.ViewGroup)view;
-            for (int i=0;i<group.getChildCount();i++) {
-                android.view.View child=surface(group.getChildAt(i));
-                if (child!=null) return child;
-            }
-        }
-        return null;
+    private int barDimension(String name) {
+        int resource=getResources().getIdentifier(name,"dimen","android");
+        return resource==0 ? 0 : getResources().getDimensionPixelSize(resource);
     }
     private void updateBars() {
-        android.view.View decor=getWindow().getDecorView(), content=surface(decor);
+        android.view.View decor=getWindow().getDecorView();
         android.view.WindowInsets insets=decor.getRootWindowInsets();
-        if (content==null || insets==null) return;
-        int[] xy=new int[2]; content.getLocationOnScreen(xy);
-        android.graphics.Point display=new android.graphics.Point();
-        getWindowManager().getDefaultDisplay().getRealSize(display);
-        int top=insets.getStableInsetTop(),bottom=insets.getStableInsetBottom();
-        if (android.os.Build.VERSION.SDK_INT>=30) {
-            android.graphics.Insets bars=insets.getInsetsIgnoringVisibility(
-                android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
-            top=bars.top; bottom=bars.bottom;
+        int top=barDimension("status_bar_height"),bottom=barDimension("navigation_bar_height");
+        if (insets!=null) {
+            top=Math.max(top,insets.getStableInsetTop());
+            bottom=Math.max(bottom,insets.getStableInsetBottom());
+            if (android.os.Build.VERSION.SDK_INT>=30) {
+                android.graphics.Insets bars=insets.getInsetsIgnoringVisibility(
+                    android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+                top=Math.max(top,bars.top); bottom=Math.max(bottom,bars.bottom);
+            }
         }
-        barOverlap=((long)Math.max(0,top-xy[1])<<32) |
-            (long)Math.max(0,xy[1]+content.getHeight()-(display.y-bottom));
+        // NativeActivity renders into its native window independently of the Java content view.
+        barOverlap=((long)top<<32) | (long)bottom;
     }
     @Override protected void onCreate(android.os.Bundle state) {
         super.onCreate(state);
