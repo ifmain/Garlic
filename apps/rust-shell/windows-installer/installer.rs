@@ -51,8 +51,12 @@ fn install() -> io::Result<()> {
         if stage.exists() { fs::remove_dir_all(&stage)?; }
         result?;
     }
+    let app = dest.join("Garlic.exe");
+    // Install-only updates also register the Beta shortcut. The running app
+    // retries this in the current user's profile on its first normal launch.
+    let _ = Command::new(&app).arg("--register-beta-shortcut").current_dir(&dest).status();
     if !env::args_os().skip(1).any(|arg| arg == "--install-only") {
-        Command::new(dest.join("Garlic.exe")).current_dir(dest).spawn()?;
+        Command::new(&app).current_dir(dest).spawn()?;
     }
     Ok(())
 }

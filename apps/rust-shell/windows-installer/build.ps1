@@ -29,7 +29,7 @@ PRODUCTVERSION $v
 BEGIN
  BLOCK "StringFileInfo" BEGIN
   BLOCK "040904b0" BEGIN
-   VALUE "ProductName", "Garlic"
+   VALUE "ProductName", "Garlic Beta"
    VALUE "ProductVersion", "$Version"
    VALUE "FileVersion", "$Version"
   END

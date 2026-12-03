@@ -1635,7 +1635,7 @@ fn desktop_vpn_card_positions_survive_disconnect() {
         fonts.families.insert(FontFamily::Name("heading".into()), fonts.families[&FontFamily::Proportional].clone());
         ctx.set_fonts(fonts);
         let mut demo = Demo {
-            connection: Default::default(), updater: Default::default(), registry: Default::default(),
+            connection: Default::default(), updater: Default::default(), migration: Default::default(), registry: Default::default(),
             pairing_form: Default::default(), session: Session {address: "127.0.0.1:1".parse().unwrap(), token: String::new()},
             state: serde_json::json!({"scope":"vpn"}), config: None, export: None, android: false,
             palette: Palette::new(false), page: Page::Vpn, menu: false, route_protocol: "trust".into(),

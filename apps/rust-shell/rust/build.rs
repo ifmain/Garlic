@@ -16,8 +16,8 @@ PRODUCTVERSION {major},{minor},{patch},0
 BEGIN
     BLOCK "StringFileInfo" BEGIN
         BLOCK "040904b0" BEGIN
-            VALUE "ProductName", "Garlic"
-            VALUE "FileDescription", "Garlic"
+            VALUE "ProductName", "Garlic Beta"
+            VALUE "FileDescription", "Garlic Beta"
             VALUE "FileVersion", "{version}"
             VALUE "ProductVersion", "{version}"
         END

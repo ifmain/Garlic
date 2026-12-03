@@ -5,6 +5,17 @@ use std::io::{self, BufRead, BufReader};
 use std::process::{Command, Stdio};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [command] if command == "--register-beta-shortcut" => {
+            garlic_demo::windows_install::prepare()?;
+            return Ok(());
+        }
+        [command, version] if command == "--remove-old-installation" => {
+            std::process::exit(garlic_demo::windows_install::remove_old_installation(version));
+        }
+        _ => {}
+    }
     let manager = std::env::current_exe()?.with_file_name("GarlicManager.exe");
     let mut process = Command::new(manager)
         .stdin(Stdio::piped())

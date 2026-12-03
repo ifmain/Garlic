@@ -157,12 +157,16 @@ enum Confirm {
 mod windows_connection;
 #[cfg(windows)]
 mod windows_updates;
+#[cfg(windows)]
+mod windows_migration;
 
 struct Demo {
     #[cfg(windows)]
     connection: windows_connection::Connection,
     #[cfg(windows)]
     updater: windows_updates::Updater,
+    #[cfg(windows)]
+    migration: windows_migration::Migration,
     #[cfg(any(windows, target_os = "android"))]
     registry: registry::RegistryView,
     #[cfg(any(windows, target_os = "android"))]
@@ -221,7 +225,7 @@ pub fn run(
         options.viewport = options.viewport.with_icon(IconData { rgba: icon.as_raw().to_vec(), width: icon.width() as u32, height: icon.height() as u32 });
     }
     eframe::run_native(
-        "Garlic",
+        if cfg!(windows) { "Garlic Beta" } else { "Garlic" },
         options,
         Box::new(move |cc| {
             let ctx = &cc.egui_ctx;
@@ -282,6 +286,12 @@ pub fn run(
                 connection: Default::default(),
                 #[cfg(windows)]
                 updater: Default::default(),
+                #[cfg(windows)]
+                migration: if verification.is_none() {
+                    windows_migration::Migration::start(ctx, config.as_deref())
+                } else {
+                    Default::default()
+                },
                 #[cfg(any(windows, target_os = "android"))]
                 registry: Default::default(),
                 #[cfg(any(windows, target_os = "android"))]
@@ -555,7 +565,7 @@ impl Demo {
             if let Some(logo) = &self.logo {
                 ui.add(Image::new((logo.id(), vec2(32.0, 32.0))).tint(p.text));
             }
-            label(ui, "Garlic", 22.0, p.text, true);
+            label(ui, "Garlic Beta", 22.0, p.text, true);
         });
         ui.add_space(18.0);
         for page in NAV {
@@ -866,7 +876,12 @@ impl eframe::App for Demo {
         if self.verify.is_none() && !self.leaving {
             let previews = self.text("channel") == "preview";
             self.updater.tick(ctx, previews, self.config.as_deref());
-            if let Some(path) = self.updater.prompt(ctx, p, self.connection.running()) {
+            if let Some(error) = self.migration.prompt(ctx, p) {
+                self.notice = Some(error);
+            }
+            if !self.migration.showing()
+                && let Some(path) = self.updater.prompt(ctx, p, self.connection.running())
+            {
                 let resume = self.connection.running().then_some(self.connection.proxy_only);
                 if self.connection.running() { let _ = self.connection.toggle(false, "", ""); }
                 self.updater.restart = Some((path, resume));
