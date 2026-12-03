@@ -12,6 +12,7 @@ public class GarlicVpn extends VpnService {
     static { System.loadLibrary("garlic_demo"); }
     static final String CONTROL = "org.garlic.mobile.VPN_CONTROL";
     static final int QUERY = 1, STOP = 2;
+    private Thread worker;
     private String route = "";
     private final android.os.Messenger control = new android.os.Messenger(new android.os.Handler(android.os.Looper.getMainLooper(), message -> {
         if (message.what == STOP && worker != null) end();
@@ -30,7 +31,6 @@ public class GarlicVpn extends VpnService {
     private static native void halt();
     private static native boolean ready();
     private native boolean runTunnel(int fd, String origin, String key, String device, String directory, String mode);
-    private Thread worker;
     private boolean stopping;
     static int status() {return phase == 2 && ready() ? 3 : phase;}
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
