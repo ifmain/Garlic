@@ -5,7 +5,7 @@ Shared Rust core and Windows/Android clients. [Garlic-server](https://github.com
 
 A self-hosted VPN for Android and Windows. Run your own Linux nodes and choose where connections enter and leave your network.
 
-**[Windows x64](https://github.com/ifmain/Garlic/releases/latest/download/Garlic-Alpha-Windows-x64.exe) · [Android](https://github.com/ifmain/Garlic/releases/latest/download/garlic-alpha.apk) · [Build from source](docs/build.md)**
+**[Windows x64](https://github.com/ifmain/Garlic/releases/download/alpha-0.9.30/Garlic-0.9.30-alpha-Windows-x64.zip) · [Android](https://github.com/ifmain/Garlic/releases/download/alpha-0.9.30/garlic-alpha.apk) · [Build from source](docs/build.md)**
 
 ## ∞ Infinity
 

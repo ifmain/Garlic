@@ -5,6 +5,7 @@ mod api;
 mod device;
 mod jobs;
 mod metrics;
+pub mod maintenance;
 mod journal;
 pub use jobs::run_job_cli;
 mod proxy;
@@ -123,6 +124,10 @@ pub fn run(args: &[&str]) -> Result<Value, StateError> {
         _ => {}
     }
     #[cfg(windows)]
+    if let ["garlic-desktop", scope @ ("system" | "proxy"), country] = args {
+        return tunnel::managed_garlic(settings, cfg, *scope == "system", country);
+    }
+    #[cfg(windows)]
     if args == ["vpn"] {
         match std::fs::remove_file(settings.side("vpn-error.json")) {
             Ok(()) => (),
@@ -170,6 +175,11 @@ pub fn run(args: &[&str]) -> Result<Value, StateError> {
         }
         ["account"] => api.admin(&settings, &cfg, "account", None),
         #[cfg(windows)]
+        ["infra", endpoint] => api.server_management(&settings, endpoint, None),
+        #[cfg(windows)]
+        ["infra", endpoint, node, state @ ("on" | "off")] => api.server_management(&settings, endpoint, Some(json!({"node":node,"enabled":*state == "on"}))),
+        #[cfg(windows)]
+        ["subscription", "installation"] => api.admin(&settings, &cfg, "subscription-installation", None),
         ["subscription", "view"] => api.admin(&settings, &cfg, "subscription-view", None),
         ["subscription"] => api.admin(&settings, &cfg, "subscription", None),
         ["subscription", "approve", name, "--code-stdin"] => api.admin(&settings, &cfg, "pair-approve", Some(&json!({"code":input()?,"name":name}))),
@@ -237,8 +247,15 @@ fn run_update(settings: &Settings, ui: bool, args: &[&str]) -> Result<Value, Sta
     }
 }
 #[cfg(target_os = "android")]
-pub use trusttunnel::mobile::{run as run_android_trusttunnel, run_with_reserve as run_android_trusttunnel_with_reserve};
+pub use trusttunnel::mobile::{run as run_android_trusttunnel, run_with_reserve as run_android_trusttunnel_with_reserve, run_routed as run_android_trusttunnel_routed};
+#[cfg(target_os = "android")]
+pub use trusttunnel::mobile::run_mobile_route;
+#[cfg(target_os = "android")]
+pub use trusttunnel::mobile::run_routed_with_events as run_android_trusttunnel_with_events;
 #[cfg(target_os = "android")]
 pub use proxy::{AndroidHttpsReserve, AndroidReserveApproval, ProtectSocket, ANDROID_RESERVE_APPROVAL_FILE};
 #[cfg(target_os = "android")]
 pub use proxy::{AndroidReserveSigner, ReserveProofChallenge, SignedReserveProof};
+
+#[cfg(target_os="android")]
+pub use android::run_mobile_garlic;

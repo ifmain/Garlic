@@ -22,8 +22,8 @@ pub fn routes() -> Value {
             ]
         ],
         [
-            "xray",
-            "Xray",
+            "trust",
+            "TrustTunnel",
             "Из подписки",
             [["DE2", "Германия 2", 55], ["NL1", "Амстердам", 60]]
         ],

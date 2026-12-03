@@ -4,6 +4,7 @@ param(
     [ValidateSet('universal','x86_64')][string]$AndroidAbi = 'universal',
     [string]$AndroidTargetDir = (Join-Path $PSScriptRoot 'rust/target/android'),
     [string]$WindowsCoreTargetDir = (Join-Path $PSScriptRoot '../../.toolchains/garlic-clean-check/target/win'),
+    [string]$WindowsSigningContainer,
     [switch]$SkipCompile,
     [Alias("Prerelease")][switch]$AndroidPrerelease,
     [switch]$AndroidUpgradeCandidate
@@ -19,6 +20,8 @@ if (Test-Path (Join-Path $repo '.toolchains/activate.ps1')) { . (Join-Path $repo
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
 $rust = Join-Path $PSScriptRoot 'rust'
 $manifest = Join-Path $rust 'Cargo.toml'
+$releaseVersion = [regex]::Match((Get-Content -Raw -LiteralPath $manifest), '(?m)^version = "([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
+if (!$releaseVersion) { throw 'Missing client release version' }
 $destination = Join-Path $repo 'output/garlic-shell'
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('garlic-shell-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $scratch,$destination -Force | Out-Null
@@ -28,7 +31,23 @@ function Run([string]$Program, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "Failed to run $Program with exit code $LASTEXITCODE" }
 }
 
+$previousReservePublisher = $env:GARLIC_RESERVE_PUBLISHER_KEY_B64
 try {
+    if ($AndroidPrerelease) {
+        if (!$env:GARLIC_RESERVE_PUBLISHER_KEY_B64) {
+            $publisherFile = Join-Path $env:LOCALAPPDATA 'Garlic/registry-admin/publisher.pub'
+            $publicHex = (Get-Content -Raw -LiteralPath $publisherFile).Trim()
+            if ($publicHex -notmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid registry public key' }
+            $publicBytes = for ($offset=0; $offset -lt 64; $offset+=2) {
+                [Convert]::ToByte($publicHex.Substring($offset,2),16)
+            }
+            $env:GARLIC_RESERVE_PUBLISHER_KEY_B64 = [Convert]::ToBase64String([byte[]]$publicBytes)
+        }
+        if ([Convert]::FromBase64String($env:GARLIC_RESERVE_PUBLISHER_KEY_B64).Length -ne 32 -or
+            $env:GARLIC_RESERVE_PUBLISHER_KEY_B64 -eq 'SAdaWX5yGhVuLgeZ3lzAxTJNxufq8c3UYlCGjsUyFd0=') {
+            throw 'Expected a production Ed25519 public key for reserve profiles'
+        }
+    }
     if ($Platform -in 'all','windows') {
         if (!$SkipCompile) { Run 'cargo' @('build','--release','--bins','--locked','--manifest-path',$manifest) }
         $directoryName=if($AndroidPrerelease){'Garlic'}else{'GarlicDemo'}
@@ -53,11 +72,17 @@ try {
         $windowsName='Garlic-Demo-Windows-x64.zip'
         if($AndroidPrerelease){
             Rename-Item -LiteralPath (Join-Path $package 'GarlicDemo.exe') -NewName 'Garlic.exe'
-            $windowsName='Garlic-0.9.24-alpha-Windows-x64.zip'
+            $windowsName="Garlic-$releaseVersion-alpha-Windows-x64.zip"
         }
         $zip=Join-Path $scratch $windowsName
         Compress-Archive -LiteralPath $package -DestinationPath $zip -CompressionLevel Optimal
         Move-Item -LiteralPath $zip -Destination (Join-Path $destination $windowsName) -Force
+    }
+    if ($WindowsSigningContainer) {
+        if (!$AndroidPrerelease -or $Platform -notin 'windows','all') {
+            throw 'Windows signing requires a Windows prerelease archive'
+        }
+        & "$PSScriptRoot/windows-installer/build.ps1" -Archive (Join-Path $destination $windowsName) -Version $releaseVersion -KeyContainer $WindowsSigningContainer
     }
     if ($Platform -in 'all','android') {
         $androidTools = Join-Path $env:ANDROID_HOME 'build-tools/35.0.0'
@@ -83,7 +108,7 @@ try {
             $androidTargets = [ordered]@{'x86_64'='x86_64-linux-android'}
         }
         foreach ($target in $androidTargets.Values) {
-            if (!$SkipCompile) { Run 'cargo' @('build','--release','--lib','--locked','--target',$target,'--manifest-path',$manifest) }
+            if (!$SkipCompile -or $AndroidPrerelease) { Run 'cargo' @('build','--release','--lib','--locked','--target',$target,'--manifest-path',$manifest) }
         }
         $unsigned = Join-Path $scratch 'unsigned.apk'
         $aligned = Join-Path $scratch 'aligned.apk'
@@ -107,7 +132,7 @@ try {
             $keystore = $env:GARLIC_ANDROID_KEYSTORE
             if (!$keystore) { throw 'Set GARLIC_ANDROID_KEYSTORE to the release signing key path' }
             $signing = @('--ks-pass','env:GARLIC_ANDROID_STORE_PASSWORD')
-            $packageName = 'Garlic-0.9.28-alpha-Android.apk'
+            $packageName = "Garlic-$releaseVersion-alpha-Android.apk"
             [xml]$xml = Get-Content -Raw -LiteralPath $androidManifest
             $androidNs = 'http://schemas.android.com/apk/res/android'
             $applicationId = 'ru.ifmain.garlic.preview'
@@ -115,11 +140,11 @@ try {
             if ($AndroidUpgradeCandidate) {
                 $applicationId = 'ru.ifmain.garlic'
                 $appLabel = 'Garlic'
-                $packageName = 'Garlic-0.9.28-alpha-Android-Upgrade.apk'
+                $packageName = "Garlic-$releaseVersion-alpha-Android-Upgrade.apk"
             }
             $xml.DocumentElement.SetAttribute('package',$applicationId)
-            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'51') | Out-Null
-            $xml.DocumentElement.SetAttribute('versionName',$androidNs,$(if ($AndroidUpgradeCandidate) { '0.9.28' } else { '0.9.28-alpha' })) | Out-Null
+            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'53') | Out-Null
+            $xml.DocumentElement.SetAttribute('versionName',$androidNs,$(if ($AndroidUpgradeCandidate) { $releaseVersion } else { "$releaseVersion-alpha" })) | Out-Null
             $xml.DocumentElement.application.provider.SetAttribute('authorities',$androidNs,($applicationId + '.updates')) | Out-Null
             $xml.DocumentElement.application.SetAttribute('label',$androidNs,$appLabel) | Out-Null
             $androidManifest = Join-Path $scratch 'AndroidManifest.xml'
@@ -172,6 +197,7 @@ try {
     )
     $built | ForEach-Object { Get-Item -LiteralPath (Join-Path $destination $_) } | Select-Object Name,Length
 } finally {
+    $env:GARLIC_RESERVE_PUBLISHER_KEY_B64 = $previousReservePublisher
     $resolved = (Resolve-Path -LiteralPath $scratch).Path
     $temp = [IO.Path]::GetDirectoryName((Join-Path ([IO.Path]::GetTempPath()) 'unused'))
     if ([IO.Path]::GetDirectoryName($resolved) -eq $temp -and

@@ -27,6 +27,8 @@ use uuid::Uuid;
 
 mod health;
 mod reserve_proof;
+#[cfg(any(windows, target_os = "android", all(test, unix)))]
+mod reserve_profile;
 #[cfg(any(target_os = "android", all(test, unix)))]
 mod android_reserve;
 #[cfg(any(target_os = "android", all(test, unix)))]
@@ -50,6 +52,8 @@ struct Endpoint {
     session: SavedSession,
 }
 struct Proxy {
+    #[cfg(feature = "alpha")]
+    legacy_extensions: bool,
     settings: Settings,
     api: Api,
     devices: Devices,
@@ -216,7 +220,7 @@ impl Proxy {
         };
         let installed = release_cache::profile::Installed::default();
         #[cfg(feature = "alpha")]
-        let installed = if std::env::var("GARLIC_ALPHA_SLOT").as_deref() != Ok("0")
+        let installed = if self.legacy_extensions && std::env::var("GARLIC_ALPHA_SLOT").as_deref() != Ok("0")
             && !self.settings.side("profile-disabled").exists() {
             let network = owner.owner_id.to_string();
             let path = self.settings.side(&format!("profile-{network}.json"));
@@ -366,13 +370,16 @@ impl Proxy {
         let mut last_error: StateError = "no authenticated route available".into();
         let mut fallback_reason = "no_eligible_native_route";
         let mut attempt = 0;
+        // With a single route there is no election. A slow destination must
+        // not block another application's first connection to the same exit.
+        let single_route = order.len() + peers.len() == 1;
         let mut election = None;
         let mut retried = false;
         while !order.is_empty() || !peers.is_empty() {
             let mut pin = self.preferred.lock().unwrap().clone();
             let available = |pin: &str| order.iter().any(|e| e.url == pin)
                 || peers.iter().any(|p| p.address == pin);
-            if pin.as_deref().is_none_or(|p| !available(p)) && election.is_none() {
+            if !single_route && pin.as_deref().is_none_or(|p| !available(p)) && election.is_none() {
                 election = Some(self.election.lock().unwrap());
                 pin = self.preferred.lock().unwrap().clone();
             }
@@ -388,7 +395,7 @@ impl Proxy {
                 }
                 match peer.open(&dest) {
                     Ok(stream) => {
-                        if election.is_some() {
+                        if single_route || election.is_some() {
                             *self.preferred.lock().unwrap() = Some(peer.address.clone());
                         }
                         drop(election);
@@ -454,7 +461,7 @@ impl Proxy {
                                 &format!("slot={} protocol=garlic", slot));
                         }
                     }
-                    if election.is_some() {
+                    if single_route || election.is_some() {
                         *self.preferred.lock().unwrap() = Some(endpoint.url.clone());
                     }
                     drop(election);
@@ -544,6 +551,11 @@ struct NetworkSlot {
 }
 fn network_slots(settings:&Settings)->Vec<NetworkSlot>{
     if !cfg!(feature="alpha"){return Vec::new()}
+    #[cfg(windows)]
+    let maintenance = match crate::maintenance::cached(settings) {
+        Ok(nodes) => nodes,
+        Err(_) => return Vec::new(),
+    };
     let Ok(entries)=std::fs::read_dir(settings.config.with_file_name("plugins-v3")) else{return Vec::new()};
     let mut ids=entries.flatten().filter_map(|e|e.file_name().into_string().ok()).collect::<Vec<_>>();
     ids.sort();
@@ -562,6 +574,8 @@ fn network_slots(settings:&Settings)->Vec<NetworkSlot>{
         let endpoints=d["connections"].as_array()?.iter().take(24).filter_map(|row|{
             if d["enabled"]!=true{return None}
             let url=crate::settings::origin(row["address"].as_str()?).ok()?;
+            #[cfg(windows)]
+            if !crate::maintenance::origin_available(&url, &maintenance) { return None; }
             let session=keys.entries.get(&url)?.clone();
             if session.expires_at<=time(){return None}
             let route=match row["kind"].as_str()?{"direct"=>Route::Direct,"ingress"=>Route::ThroughRu,_=>return None};
@@ -580,9 +594,14 @@ fn network_slots(settings:&Settings)->Vec<NetworkSlot>{
             Ok(true) => read("connector-managed-https").filter(Value::is_object),
             Err(_) => None,
         };
-        let gate=Arc::new(connector::SlotGate::new(slot.side("installed-gpf")));
+        let gate=connector::SlotGate::new(slot.side("installed-gpf"));
+        #[cfg(windows)]
+        let gate=gate.with_maintenance(settings);
+        let gate=Arc::new(gate);
         let peers=d["connections"].as_array()?.iter().take(24).filter_map(|row|{
             let kind=row["kind"].as_str()?;let address=row["address"].as_str()?;
+            #[cfg(windows)]
+            if !crate::maintenance::origin_available(address, &maintenance) { return None; }
 
             if !m["transports"].as_array()?.iter().any(|v|v.as_str()==Some(kind)){return None}
             let wire=if m["wire_abi"]==1{
@@ -686,14 +705,14 @@ pub fn serve(
     tunnel_ready: Option<Arc<AtomicBool>>,
 ) -> Result<(), StateError> {
     crate::journal::write(&settings.config, "proxy_start", match cfg.mode.as_str() { "auto" => "auto", "direct" => "direct", "ru" => "ingress", _ => "unknown" });
-    let result = serve_inner(settings, cfg, api, address, stop, ready, tunnel_ready);
+    let result = serve_inner(settings, cfg, api, address, stop, ready, tunnel_ready, None);
     match &result {
         Err(e) => crate::journal::write(&settings.config, "proxy_error", crate::journal::reason(&e.to_string())),
         Ok(()) => crate::journal::write(&settings.config, "proxy_stop", ""),
     }
     result
 }
-fn serve_inner(
+pub(crate) fn serve_inner(
     settings: &Settings,
     cfg: &Config,
     api: Api,
@@ -701,6 +720,7 @@ fn serve_inner(
     stop: Arc<AtomicBool>,
     ready: Option<std::sync::mpsc::SyncSender<SocketAddr>>,
     tunnel_ready: Option<Arc<AtomicBool>>,
+    selected_session: Option<crate::settings::SavedSession>,
 ) -> Result<(), StateError> {
     if !address.ip().is_loopback() {
         return Err("this client proxy accepts a loopback bind address".into());
@@ -715,7 +735,7 @@ fn serve_inner(
     }) {
         return Err("invalid relay exit ID".into());
     }
-    let sessions = route_sessions(settings)?;
+    let sessions = if selected_session.is_none() { Some(route_sessions(settings)?) } else { None };
     let mut endpoints = vec![];
     for (kind, urls) in [
         (Route::Direct, &cfg.storage_urls),
@@ -727,7 +747,7 @@ fn serve_inner(
             continue;
         }
         for url in urls {
-            if let Some(session) = sessions.entries.get(url).filter(|s| s.expires_at > time()) {
+            if let Some(session) = selected_session.as_ref().or_else(|| sessions.as_ref()?.entries.get(url)).filter(|s| s.expires_at > time()) {
                 endpoints.push(Endpoint {
                     slot: None,
                     url: url.clone(),
@@ -739,7 +759,7 @@ fn serve_inner(
     }
     let mut peers=Vec::new();
     let mut hooks=Vec::new();
-    for slot in network_slots(settings) {
+    for slot in if selected_session.is_some() { Vec::new() } else { network_slots(settings) } {
         if required_exit.is_none(){peers.extend(slot.peers);}
         hooks.push((slot.id,slot.guest,slot.gate));
         endpoints.extend(slot.endpoints.into_iter().filter(|e|{
@@ -755,6 +775,8 @@ fn serve_inner(
     listener.set_nonblocking(true)?;
     let devices = Devices::new(api.clone(), settings)?;
     let proxy = Arc::new(Proxy {
+        #[cfg(feature = "alpha")]
+        legacy_extensions: selected_session.is_none(),
         settings: settings.clone(),
         api,
         devices,

@@ -70,3 +70,74 @@ pub fn open_device(
     }
     Ok(view)
 }
+
+/// Open the fleet-wide status object using the enrolled installation identity.
+pub fn open_node_status(
+    scope: Uuid,
+    publisher: &VerifyingKey,
+    key: &SigningKey,
+    blob: &[u8],
+) -> Result<Value> {
+    let identity = installation_identity(key)?;
+    let plaintext = snapshot::open(scope.as_bytes(), blob, publisher, &identity)?;
+    let view: Value = serde_json::from_slice(&plaintext)?;
+    let nodes = view["maintenance_nodes"]
+        .as_array()
+        .ok_or("missing node list")?;
+    if view["kind"] != "node-status"
+        || view["issued_at"].as_u64().is_none()
+        || !nodes
+            .iter()
+            .all(|node| matches!(node.as_str(), Some("t1" | "t2" | "s1" | "s2" | "s3")))
+    {
+        return Err("invalid fleet status snapshot".into());
+    }
+    Ok(view)
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    #[test]
+    fn encrypted_status_and_subscription_cannot_be_substituted() {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let signer = SigningKey::from_bytes(&[2; 32]);
+        let id = key
+            .verifying_key()
+            .to_bytes()
+            .map(|b| format!("{b:02x}"))
+            .concat();
+        let recipient = recipient(&id).unwrap();
+        let scope = Uuid::from_bytes([7; 16]);
+        let seal = |view: Value| {
+            snapshot::seal(
+                scope.as_bytes(),
+                &serde_json::to_vec(&view).unwrap(),
+                &signer,
+                std::slice::from_ref(&recipient),
+            )
+            .unwrap()
+        };
+        let status = seal(
+            serde_json::json!({"kind":"node-status","issued_at":1,"maintenance_nodes":["s2"]}),
+        );
+        let read = |blob: &[u8]| open_node_status(scope, &signer.verifying_key(), &key, blob);
+        assert_eq!(read(&status).unwrap()["maintenance_nodes"][0], "s2");
+        assert!(open_device(scope, &signer.verifying_key(), &key, &status).is_err());
+        assert!(
+            read(&seal(
+                serde_json::json!({"id": scope.to_string(),"devices":[{"id":id}]})
+            ))
+            .is_err()
+        );
+        assert!(
+            open_node_status(
+                scope,
+                &signer.verifying_key(),
+                &SigningKey::from_bytes(&[3; 32]),
+                &status
+            )
+            .is_err()
+        );
+    }
+}

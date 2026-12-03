@@ -115,16 +115,6 @@ impl Demo {
     pub(super) fn mobile_status(&self) -> i32 {
         self.vpn_activity(|env,a|env.call_method(a,"tunnelStatus","()I",&[])?.i()).unwrap_or(-1)
     }
-    pub(super) fn select_mobile_route(&mut self, id: &str) {
-        let Some(dir) = self.config.as_ref() else { return };
-        if std::fs::write(dir.join("route-country"), id).is_err() {
-            self.notice = Some("Не удалось сохранить маршрут.".into());
-            return;
-        }
-        self.manual = id != "auto";
-        self.route = id.into();
-    }
-
     pub(super) fn toggle_mobile(&mut self) -> bool {
         let status=self.mobile_status();
         let result=if status>0 {
@@ -135,24 +125,49 @@ impl Demo {
                 "https://s3.cs2u.ru:8443" | "https://212.34.147.227:8443" | "https://t1.cs2u.ru:8443" |
                 "https://t2.cs2u.ru:8443" | "https://w3.cs2u.ru:8443" | "https://194.87.111.169:8443" |
                 "https://80.64.31.193:8443");
-            if self.manual && !fleet {
+            if self.route_protocol != "dev" && self.manual && !fleet {
                 self.notice = Some("Для этой подписки доступен автоматический маршрут её сервера.".into());
                 return false;
             }
-            let origin = match (self.manual, self.route.as_str()) {
-                (true,"de") => "https://s1.cs2u.ru:8443",
-                (true,"nl") => "https://212.34.147.227:8443",
-                _ => origin,
+            if self.route_protocol == "dev" && !self.android_reserve_files().is_ok_and(|dir|
+                garlic_internal_network::AndroidReserveApproval::is_installed(&dir)) {
+                self.navigate(Page::External);
+                self.notice = Some("Для Dev Connection добавьте подписанный резерв этого устройства.".into());
+                return false;
+            }
+            let garlic = self.route_protocol == "garlic";
+            let russian_login = matches!(origin, "https://t1.cs2u.ru:8443" | "https://t2.cs2u.ru:8443" |
+                "https://w3.cs2u.ru:8443" | "https://194.87.111.169:8443" | "https://80.64.31.193:8443");
+            let (origin, mode) = match (self.manual, self.route.as_str(), garlic) {
+                _ if self.route_protocol == "dev" => (origin, "dev"),
+                (true, "ru", false) => ("https://s1.cs2u.ru:8443", "trust-ru"),
+                (true, "ru", true) => ("https://t1.cs2u.ru:8443", "garlic-ru"),
+                (true, "de", _) => ("https://s1.cs2u.ru:8443", self.route_protocol.as_str()),
+                (true, "nl", _) => ("https://212.34.147.227:8443", self.route_protocol.as_str()),
+                (false, _, true) if russian_login => (origin, "garlic-ru"),
+                (false, _, false) if russian_login => ("https://s1.cs2u.ru:8443", "trust"),
+                _ => (origin, self.route_protocol.as_str()),
             };
+            let cached = self.config.as_ref().and_then(|dir| std::fs::read(dir.join("node-maintenance.json")).ok());
+            let nodes = cached.as_deref().and_then(|data| serde_json::from_slice::<Vec<String>>(data).ok()).unwrap_or_default();
+            let alternate;
+            let origin = if mode == "trust" && !garlic_internal_network::maintenance::origin_available(origin, &nodes) {
+                alternate = super::android_registry::available_exit(self.config.as_deref(), key, &nodes,
+                    self.manual.then_some(self.route.as_str()));
+                match alternate.as_deref() {
+                    Some(url) => url,
+                    None => {
+                        self.notice = Some("Узел на обслуживании. Для этого маршрута нет другого доступного выхода с сохранённым входом.".into());
+                        return false;
+                    }
+                }
+            } else { origin };
             self.vpn_activity(|env,a|{
-                let origin=match origin.trim_end_matches('/') {
-                    "https://t1.cs2u.ru:8443" | "https://t2.cs2u.ru:8443" | "https://w3.cs2u.ru:8443"
-                    | "https://194.87.111.169:8443" | "https://80.64.31.193:8443" => "https://s1.cs2u.ru:8443",
-                    _ => origin,
-                };
                 let origin=env.new_string(origin)?;
                 let key=env.new_string(key)?;
-                env.call_method(a,"connectTunnel","(Ljava/lang/String;Ljava/lang/String;)V",&[JValue::Object(&origin),JValue::Object(&key)])?.v()
+                let mode=env.new_string(mode)?;
+                env.call_method(a,"connectTunnel","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                    &[JValue::Object(&origin),JValue::Object(&key),JValue::Object(&mode)])?.v()
             })
         } else {
             self.navigate(Page::Subscription);

@@ -72,9 +72,25 @@ fn legacy_sessions(directory: Option<&Path>) -> BTreeMap<String, LegacySession> 
     entries
 }
 
+pub(super) fn available_exit(directory: Option<&Path>, key: &str, nodes: &[String], country: Option<&str>) -> Option<String> {
+    let saved = legacy_sessions(directory);
+    garlic_internal_network::maintenance::available_exit(nodes, country,
+        |origin| saved.get(origin).is_some_and(|session| session.token == key)).map(str::to_owned)
+}
+
+fn maintenance_nodes(directory: Option<&Path>) -> Result<Vec<String>, &'static str> {
+    let Some(directory) = directory else { return Ok(Vec::new()); };
+    match std::fs::read(directory.join("node-maintenance.json")) {
+        Ok(data) => serde_json::from_slice(&data).map_err(|_| "Не удалось прочитать статус узлов."),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err("Не удалось прочитать статус узлов."),
+    }
+}
+
 fn sole_legacy(
     entries: BTreeMap<String, LegacySession>,
     now: u64,
+    nodes: &[String],
 ) -> Option<(String, LegacySession)> {
     // Don't infer which account was active merely because another one expired.
     let first = entries.values().next()?;
@@ -82,12 +98,12 @@ fn sole_legacy(
         return None;
     }
     entries.into_iter().filter(|(url, session)| valid_legacy(url, session, now))
-        .min_by_key(|(url,_)| match url.as_str() {
+        .min_by_key(|(url,_)| (!garlic_internal_network::maintenance::origin_available(url, nodes), match url.as_str() {
             "https://s1.cs2u.ru:8443" => 0,
             "https://s2.cs2u.ru:8443" => 1,
             "https://212.34.147.227:8443" | "https://s3.cs2u.ru:8443" => 2,
             _ => 3,
-        })
+        }))
 }
 
 fn legacy_access(origin: &str, session: LegacySession, directory: Option<&Path>)
@@ -122,6 +138,12 @@ impl Default for Login {
 }
 
 impl Login {
+    pub(super) fn primary_action(&self, running: bool) -> super::startup_action::Action {
+        super::startup_action::action(running,
+            matches!(self.auto_resume, AutoResume::Unchecked | AutoResume::Pending(_)),
+            self.session.as_ref().and_then(Access::tunnel_login).is_some())
+    }
+
     pub(super) fn enter_paired(&mut self, directory: Option<&PathBuf>) -> Result<(), &'static str> {
         self.session = Some(Access {
             origin: trusted_origin(&self.origin)?,
@@ -204,6 +226,25 @@ impl Access {
         operation: Operation,
         app: &winit::platform::android::activity::AndroidApp,
     ) -> Result<Subscription, &'static str> {
+        let key = super::android_identity::signing_key(app)?.verifying_key();
+        let id: String = key.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let mut sub = self.read_registry(operation, app, &id)?;
+        if let (Some(nodes), Some(dir), Some(host)) = (&sub.maintenance_nodes, self.ca.as_deref().and_then(|p| p.parent()), self.origin.host_str()) {
+            if garlic_internal_network::maintenance::fleet_node(host).is_some() {
+                let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| "Не удалось сохранить статус узлов.")?;
+                serde_json::to_writer(&mut file, nodes).map_err(|_| "Не удалось записать статус узлов.")?;
+                file.persist(dir.join("node-maintenance.json")).map_err(|_| "Не удалось сохранить статус узлов.")?;
+            }
+        }
+        sub.current_device_id = Some(id.clone());
+        if !sub.devices.iter().any(|d| d.id == id) && sub.enrollment_error.is_none() {
+            sub.enrollment_error = Some("Этот телефон отсутствует в полученном списке. Обновите подписку при доступном координаторе.".into());
+        }
+        Ok(sub)
+    }
+
+    fn read_registry(&self, operation: Operation, app: &winit::platform::android::activity::AndroidApp, id: &str)
+        -> Result<Subscription, &'static str> {
         let mut builder = Client::builder()
             .https_only(true)
             .redirect(Policy::none())
@@ -232,6 +273,13 @@ impl Access {
             )
         });
         let read_only=matches!(operation, Operation::Read);
+        let nodes = maintenance_nodes(self.ca.as_deref().and_then(Path::parent))?;
+        if !garlic_internal_network::maintenance::origin_available(self.origin.as_str(), &nodes) {
+            if read_only {
+                if let Some(view) = cloud.as_ref().and_then(|cloud| cloud.read()) { return Ok(view); }
+            }
+            return Err("Сервер на обслуживании. Выберите другой сохранённый вход.");
+        }
         if !read_only {
             if let Some(cloud)=&cloud {cloud.forget()?;}
         }
@@ -265,7 +313,13 @@ impl Access {
         if self.key.is_none() && !matches!(operation, Operation::Read) {
             return Err("Для управления устройствами войдите по ключу подписки.");
         }
+        let mut inventory = None;
         match operation {
+            Operation::Infra { origin, change } => {
+                if origin.trim_end_matches('/') != self.origin.as_str().trim_end_matches('/') { return Err("Сеанс сервера изменился."); }
+                if let Some((node, enabled)) = change { call("/v1/infra/maintenance", Some(serde_json::json!({"node":node,"enabled":enabled})))?; }
+                inventory = Some(call("/v1/infra/services", None)?.json::<Value>().map_err(|_| "Не удалось прочитать состояние служб.")?);
+            }
             Operation::Read => (),
             Operation::Revoke(id) => {
                 call(
@@ -311,15 +365,13 @@ impl Access {
         let mut live: Value = serde_json::from_slice(&data)
             .map_err(|_| "Сервер вернул неизвестный формат подписки.")?;
         if read_only && self.key.is_some() && live["id"].is_string() {
-            let installation=super::android_identity::signing_key(app)?.verifying_key();
-            let id:String=installation.as_bytes().iter().map(|b|format!("{b:02x}")).collect();
             if live["devices"].as_array().is_some_and(|rows|!rows.iter().any(|row|row["id"]==id)) {
                 let (code,_)=super::pairing_qr::android_proof(app,"garlic:pair:v1:",b"Garlic subscription pairing v1\0")?;
                 match call("/v1/subscription/pair/approve",Some(serde_json::json!({"code":code,"name":"Garlic Legacy"}))) {
                     Ok(_) => (),
                     Err(error) => {
                         let mut sub: Subscription = serde_json::from_value(live).map_err(|_| "Не удалось прочитать подписку.")?;
-                        sub.enrollment_error = Some(error);
+                        sub.enrollment_error = Some(error.into());
                         return Ok(sub);
                     }
                 }
@@ -334,6 +386,10 @@ impl Access {
                 let _ = cloud.remember(&live);
             }
         }
+        if live["manage_servers"] == true {
+            live["management_origin"] = serde_json::json!(self.origin.as_str());
+            if let Some(inventory) = inventory { live["inventory"] = inventory; }
+        }
         serde_json::from_value(live).map_err(|_| "Сервер вернул неизвестный формат подписки.")
     }
 }
@@ -342,6 +398,9 @@ impl Demo {
     pub(super) fn tick_android_resume(&mut self, ctx: &Context) {
         use std::sync::mpsc::{channel, TryRecvError};
         let state = std::mem::replace(&mut self.mobile_login.auto_resume, AutoResume::Done);
+        if !self.flag("signedOut") && self.mobile_login.session.is_some() && matches!(state, AutoResume::Unchecked) {
+            self.load_registry(ctx, Operation::Read);
+        }
         if self.flag("signedOut") || self.mobile_login.session.is_some() {
             return;
         }
@@ -349,7 +408,11 @@ impl Demo {
             AutoResume::Unchecked => {
                 let directory = self.config.as_deref();
                 let Some(store) = read_legacy_store(directory) else { return };
-                let Some((origin, old)) = sole_legacy(store.entries, unix_time()) else { return };
+                let nodes = match maintenance_nodes(directory) {
+                    Ok(nodes) => nodes,
+                    Err(message) => { self.notice = Some(message.into()); return; }
+                };
+                let Some((origin, old)) = sole_legacy(store.entries, unix_time(), &nodes) else { return };
                 let Ok(access) = legacy_access(&origin, old, directory) else { return };
                 let (send, receive) = channel();
                 let app = self.android_app.clone();
@@ -366,8 +429,8 @@ impl Demo {
                     self.mobile_login.session = Some(access);
                     self.registry = RegistryView::Ready(subscription);
                 }
-                Ok((access, Err(error))) => {
-                    self.mobile_login.session = Some(access);
+                Ok((_, Err(error))) => {
+                    self.mobile_login.session = None;
                     self.notice = Some(error.into());
                 },
                 Err(TryRecvError::Disconnected) => {
@@ -400,15 +463,15 @@ mod tests {
     fn auto_resume_requires_exactly_one_valid_legacy_entry() {
         let expected = "https://fixture.invalid/";
         assert_eq!(
-            sole_legacy([saved(expected, 11)].into(), 10).map(|(origin, _)| origin),
+            sole_legacy([saved(expected, 11)].into(), 10, &[]).map(|(origin, _)| origin),
             Some(expected.into())
         );
-        assert!(sole_legacy(BTreeMap::new(), 10).is_none());
-        assert!(sole_legacy([saved(expected, 10)].into(), 10).is_none());
-        assert!(sole_legacy([saved("http://fixture.invalid/", 11)].into(), 10).is_none());
-        assert!(sole_legacy([saved(expected, 11), saved("https://another.invalid/", 9)].into(), 10).is_some());
+        assert!(sole_legacy(BTreeMap::new(), 10, &[]).is_none());
+        assert!(sole_legacy([saved(expected, 10)].into(), 10, &[]).is_none());
+        assert!(sole_legacy([saved("http://fixture.invalid/", 11)].into(), 10, &[]).is_none());
+        assert!(sole_legacy([saved(expected, 11), saved("https://another.invalid/", 9)].into(), 10, &[]).is_some());
         let (url,mut other)=saved("https://other.invalid/",12);
         other.token="different".into();
-        assert!(sole_legacy([saved(expected,11),(url,other)].into(),10).is_none());
+        assert!(sole_legacy([saved(expected,11),(url,other)].into(),10,&[]).is_none());
     }
 }

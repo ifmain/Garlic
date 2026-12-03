@@ -27,6 +27,8 @@ struct Grant {
 #[derive(Serialize, Deserialize)]
 struct Saved {
     grant: Grant,
+    #[serde(default)]
+    node_status: Option<Grant>,
     issued_at: u64,
 }
 
@@ -68,7 +70,7 @@ impl<'a> Cloud<'a> {
         ]
         .concat()
     }
-    fn fetch(&self, grant: &Grant) -> Result<Value> {
+    fn fetch(&self, grant: &Grant, status: bool) -> Result<Value> {
         let url = Url::parse(&grant.url)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         if grant.expires_at <= now
@@ -94,7 +96,7 @@ impl<'a> Cloud<'a> {
         }
         let mut blob = Vec::new();
         response.take(9 * 1024 * 1024 + 1).read_to_end(&mut blob)?;
-        garlic_snapshot_wire::open_device(scope, &publisher, &key, &blob)
+        if status { garlic_snapshot_wire::open_node_status(scope, &publisher, &key, &blob) } else { garlic_snapshot_wire::open_device(scope, &publisher, &key, &blob) }
     }
     pub(super) fn read(&self) -> Option<Subscription> {
         let mut data = Vec::new();
@@ -119,9 +121,18 @@ impl<'a> Cloud<'a> {
             )
             .ok()?;
         let saved: Saved = serde_json::from_slice(&plaintext).ok()?;
-        let mut view = self.fetch(&saved.grant).ok()?;
+        let mut view = self.fetch(&saved.grant, false).ok()?;
         if view["issued_at"].as_u64()? < saved.issued_at {
             return None;
+        }
+        if let Some(status_grant) = &saved.node_status {
+            if status_grant.publisher != saved.grant.publisher || status_grant.scope == saved.grant.scope {
+                return None;
+            }
+            let status = self.fetch(status_grant, true).ok()?;
+            if status["issued_at"].as_u64()? >= view["issued_at"].as_u64()? {
+                view["maintenance_nodes"] = status["maintenance_nodes"].clone();
+            }
         }
         view["source"] = Value::from("object_storage");
         serde_json::from_value(view).ok()
@@ -135,7 +146,7 @@ impl<'a> Cloud<'a> {
     }
     pub(super) fn remember(&self, live: &Value) -> Result<()> {
         let grant: Grant = serde_json::from_value(live["snapshot_download"].clone())?;
-        let view = self.fetch(&grant)?;
+        let view = self.fetch(&grant, false)?;
         let rows = |v: &Value| -> Option<Vec<(String, String)>> {
             let mut rows: Vec<_> = v["devices"]
                 .as_array()?
@@ -152,7 +163,9 @@ impl<'a> Cloud<'a> {
         {
             return Err("snapshot behind coordinator".into());
         }
+        let node_status = serde_json::from_value(live["snapshot_download"]["node_status"].clone())?;
         let saved = Saved {
+            node_status,
             grant,
             issued_at: view["issued_at"].as_u64().ok_or("missing timestamp")?,
         };

@@ -1,5 +1,15 @@
 # Opt-in managed HTTPS reserve, Windows alpha
 
+In Routes, select **Dev Connection** and load the signed HTTPS profile for
+the current subscription. The native Windows client verifies the publisher,
+primary origin, validity period and certificates before replacing its saved
+profile. The device authenticates to the reserve with its existing DPAPI
+installation identity. Signing out clears the approval. Both local proxy
+and Wintun modes carry TCP through the reserve. The primary coordinator can
+be offline while the reserve is in use.
+
+## Legacy network slot
+
 Use an existing signed and enabled network slot declaring an HTTPS connector
 with the TLS layer. A separate client.connector-managed-https sidecar next to
 client.installed-gpf is an object keyed by the exact configured HTTPS address.
@@ -97,7 +107,11 @@ the existing build-pinned signing key can offer a real profile.
 The envelope uses standard-base64 `payload` and `signature` as in release
 metadata. Ed25519 signs
 `b"Garlic Android HTTPS reserve profile v1\0" || payload_bytes` using the
-build-pinned `GARLIC_PUBLISHER_KEY_B64` public key. The UTF-8 payload
+build-pinned `GARLIC_RESERVE_PUBLISHER_KEY_B64` public key. Android prereleases
+read the registry administrator's public key from `Garlic/registry-admin/publisher.pub`
+under LocalAppData unless the build environment supplies this variable. The
+reserve key authorizes only reserve profiles. Existing custom builds without
+a separate reserve key use their `GARLIC_PUBLISHER_KEY_B64`. The UTF-8 payload
 contains these exact fields:
 
 - `version`: `1`

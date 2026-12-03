@@ -17,6 +17,8 @@ mod android_ui;
 mod pairing_qr;
 #[cfg(any(windows, target_os = "android"))]
 mod registry;
+#[cfg(any(target_os = "android", test))]
+mod startup_action;
 mod screens;
 #[cfg(windows)]
 mod tray;
@@ -52,7 +54,7 @@ impl Page {
             Self::Engines => "Ядра подключения",
             Self::Logs => "Журнал",
             Self::Settings => "Настройки",
-            Self::Profile => "Профили",
+            Self::Profile => "Профиль",
             Self::Appearance => "Оформление",
             Self::Updates => "Обновления",
             Self::Split => "Раздельное туннелирование",
@@ -153,10 +155,14 @@ enum Confirm {
 #[cfg(windows)]
 #[path = "ui/windows_connection.rs"]
 mod windows_connection;
+#[cfg(windows)]
+mod windows_updates;
 
 struct Demo {
     #[cfg(windows)]
     connection: windows_connection::Connection,
+    #[cfg(windows)]
+    updater: windows_updates::Updater,
     #[cfg(any(windows, target_os = "android"))]
     registry: registry::RegistryView,
     #[cfg(any(windows, target_os = "android"))]
@@ -168,7 +174,13 @@ struct Demo {
     android: bool,
     palette: Palette,
     page: Page,
+    #[cfg(target_os = "android")]
+    history: Vec<Page>,
     menu: bool,
+    #[cfg(any(windows, target_os = "android"))]
+    route_protocol: String,
+    #[cfg(target_os="android")]
+    system_bars_dark: Option<bool>,
     route: String,
     manual: bool,
     logo: Option<TextureHandle>,
@@ -185,7 +197,6 @@ struct Demo {
     room_name: String,
     room_visibility: String,
     room_code: String,
-    tests: Vec<String>,
     verify: Option<Verification>,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
@@ -265,6 +276,8 @@ pub fn run(
             let mut demo = Demo {
                 #[cfg(windows)]
                 connection: Default::default(),
+                #[cfg(windows)]
+                updater: Default::default(),
                 #[cfg(any(windows, target_os = "android"))]
                 registry: Default::default(),
                 #[cfg(any(windows, target_os = "android"))]
@@ -278,7 +291,13 @@ pub fn run(
                 android,
                 palette: Palette::new(false),
                 page: Page::Vpn,
+                #[cfg(target_os = "android")]
+                history: Vec::new(),
                 menu: false,
+                #[cfg(any(windows, target_os = "android"))]
+                route_protocol: "trust".into(),
+                #[cfg(target_os="android")]
+                system_bars_dark: None,
                 route: "garlic".into(),
                 manual: false,
                 logo,
@@ -295,13 +314,12 @@ pub fn run(
                 room_name: String::new(),
                 room_visibility: "private".into(),
                 room_code: String::new(),
-                tests: Vec::new(),
                 verify: verification.map(Verification::new),
                 #[cfg(windows)]
                 tray: if verification_enabled() {
                     None
                 } else {
-                    logo_image.and_then(|image| tray::Tray::new(image).ok())
+                    logo_image.and_then(|image| tray::Tray::new(image, cc).ok())
                 },
                 #[cfg(windows)]
                 leaving: false,
@@ -309,10 +327,19 @@ pub fn run(
                 android_app,
             };
             #[cfg(windows)]
+            {
+                let saved = demo.config.as_ref().and_then(|dir| std::fs::read_to_string(dir.join("update-channel")).ok());
+                demo.command("channel", if saved.as_deref() == Some("stable") { "stable" } else { "preview" }, &[]);
+            }
+            #[cfg(windows)]
             if std::env::args_os().any(|arg|arg=="--local-proxy"){demo.command("scope","proxy",&[]);}
-            #[cfg(target_os = "android")]
+            #[cfg(any(windows, target_os = "android"))]
             if let Some(country) = demo.config.as_ref().and_then(|d| std::fs::read_to_string(d.join("route-country")).ok()) {
-                if matches!(country.as_str(), "de" | "nl") { demo.route = country; demo.manual = true; }
+                if matches!(country.as_str(), "de" | "nl" | "ru") { demo.route = country; demo.manual = true; }
+            }
+            #[cfg(any(windows, target_os="android"))]
+            if let Some(id) = demo.config.as_ref().and_then(|d| std::fs::read_to_string(d.join("route-protocol")).ok()) {
+                if matches!(id.as_str(), "garlic" | "dev") { demo.route_protocol = id; }
             }
             if demo.verify.is_none() {
                 if let Some(theme) = demo
@@ -327,7 +354,7 @@ pub fn run(
             }
             #[cfg(windows)]
             if std::env::args_os().any(|arg|arg=="--connect-system"){
-                if let Err(e)=demo.connection.toggle(false){demo.notice=Some(e.to_string());}
+                if let Err(e)=demo.connection.toggle(false, &demo.route_protocol, if demo.manual { &demo.route } else { "auto" }){demo.notice=Some(e.to_string());}
             }
             Ok(Box::new(demo))
         }),
@@ -356,6 +383,17 @@ fn logo_image() -> Option<ColorImage> {
 }
 
 impl Demo {
+    #[cfg(any(windows, target_os="android"))]
+    pub(super) fn select_route_country(&mut self, id: &str) {
+        let Some(dir) = self.config.as_ref() else { return };
+        if std::fs::create_dir_all(dir).and_then(|_| std::fs::write(dir.join("route-country"), id)).is_err() {
+            self.notice = Some("Не удалось сохранить маршрут.".into());
+            return;
+        }
+        self.manual = id != "auto";
+        self.route = id.into();
+    }
+
     fn command(&mut self, action: &str, value: &str, extra: &[(&str, &str)]) -> bool {
         #[cfg(target_os = "android")]
         if action=="connect" {return self.toggle_mobile()}
@@ -369,7 +407,7 @@ impl Demo {
                     Err(e)=>{self.notice=Some(e.to_string());return false},
                 }
             }
-            if let Err(error) = self.connection.toggle(proxy_only) {self.notice=Some(error.to_string()); return false}
+            if let Err(error) = self.connection.toggle(proxy_only, &self.route_protocol, if self.manual { &self.route } else { "auto" }) {self.notice=Some(error.to_string()); return false}
             return true
         }
         let mut fields = Fields::from([
@@ -401,6 +439,15 @@ impl Demo {
     }
 
     fn navigate(&mut self, page: Page) {
+        #[cfg(target_os = "android")]
+        if self.page != page {
+            self.history.retain(|previous| *previous != self.page);
+            self.history.push(self.page);
+        }
+        self.show_destination(page);
+    }
+
+    fn show_destination(&mut self, page: Page) {
         #[cfg(any(windows, target_os = "android"))]
         {
             self.registry = Default::default();
@@ -448,6 +495,10 @@ impl Demo {
         };
         ctx.set_theme(mode);
         let dark = ctx.theme() == Theme::Dark;
+        #[cfg(target_os="android")]
+        if self.system_bars_dark != Some(dark) && self.vpn_activity(|env, activity| {
+            env.call_method(activity, "setDarkThemeBars", "(Z)V", &[jni::objects::JValue::Bool(dark as u8)])?.v()
+        }).is_ok() { self.system_bars_dark = Some(dark); }
         let p = Palette::new(dark);
         self.palette = p;
         let mut style = (*ctx.style()).clone();
@@ -632,6 +683,20 @@ impl eframe::App for Demo {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         #[cfg(target_os = "android")]
         {
+            let back = self.vpn_activity(|env, activity| {
+                env.call_method(activity, "takeBackRequests", "()I", &[])?.i()
+            }).unwrap_or(0);
+            let native_back = ctx.input(|input| input.key_released(Key::BrowserBack));
+            for _ in 0..back.max(i32::from(native_back)) {
+                if self.confirm.take().is_some() { continue; }
+                if self.notice.take().is_some() { continue; }
+                if let Some(page) = self.history.pop() { self.show_destination(page); }
+                else if self.page != Page::Vpn { self.show_destination(Page::Vpn); }
+                else {
+                    let _ = self.vpn_activity(|env, activity| env.call_method(activity, "backgroundClient", "()V", &[])?.v());
+                    break;
+                }
+            }
             self.tick_android_resume(ctx);
             ctx.request_repaint_after(std::time::Duration::from_millis(400));
         }
@@ -708,7 +773,7 @@ impl eframe::App for Demo {
                     vec2(ui.available_width(), 54.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        if compact && glyph_button(ui, p, "menu", "Разделы").clicked() {
+                        if compact && !self.android && glyph_button(ui, p, "menu", "Разделы").clicked() {
                             self.menu = !self.menu;
                         }
                         if !compact {
@@ -1084,6 +1149,7 @@ fn draw_icon(p: &Painter, at: Pos2, name: &str, scale: f32, color: Color32) {
         "down" => {
             line(&[(-4., -2.), (0., 2.), (4., -2.)]);
         }
+        "check" => { line(&[(-6., 0.), (-2., 4.), (6., -5.)]); }
         "update" => {
             line(&[(0., -7.), (0., 3.), (-3., 0.)]);
             line(&[(0., 3.), (3., 0.)]);

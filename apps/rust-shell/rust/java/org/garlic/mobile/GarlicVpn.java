@@ -15,7 +15,7 @@ public class GarlicVpn extends VpnService {
     private static native void reset();
     private static native void halt();
     private static native boolean ready();
-    private native boolean runTunnel(int fd, String origin, String key, String device, String directory);
+    private native boolean runTunnel(int fd, String origin, String key, String device, String directory, String mode);
     private Thread worker;
     private boolean stopping;
     static int status() {return phase == 2 && ready() ? 3 : phase;}
@@ -23,7 +23,11 @@ public class GarlicVpn extends VpnService {
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel("tunnel", "Подключение", NotificationManager.IMPORTANCE_LOW));
         startForeground(17, new Notification.Builder(this,"tunnel").setSmallIcon(getResources().getIdentifier("ic_garlic_notification","drawable",getPackageName()))
-            .setContentTitle("Garlic · TrustTunnel").setOngoing(true).build());
+            .setContentTitle("Garlic").setContentText("Служба VPN работает")
+            .setContentIntent(android.app.PendingIntent.getActivity(this, 0,
+                new Intent(this, GarlicActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                android.app.PendingIntent.FLAG_IMMUTABLE))
+            .setOnlyAlertOnce(true).setOngoing(true).build());
         if (worker != null) return START_NOT_STICKY;
         String[] request = GarlicActivity.takeRequest();
         if (request == null) { stopSelf(); return START_NOT_STICKY; }
@@ -54,7 +58,7 @@ public class GarlicVpn extends VpnService {
                     if (tun == null) event("Android не разрешил создать VPN");
                     else {
                         event("Android создал TUN");
-                        if (!runTunnel(tun.getFd(), request[0], request[1], id, getFilesDir().getAbsolutePath()))
+                        if (!runTunnel(tun.getFd(), request[0], request[1], id, getFilesDir().getAbsolutePath(), request[2]))
                             event("Соединение с выходным узлом завершилось с ошибкой");
                     }
                 }

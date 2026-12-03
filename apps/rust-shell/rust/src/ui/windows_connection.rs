@@ -10,6 +10,7 @@ pub(super) struct Connection {
     child: Option<Child>,
     updates: Option<Receiver<String>>,
     pub(super) host: Option<String>,
+    pub(super) protocol: String,
     stopping: bool,
 }
 
@@ -28,7 +29,7 @@ impl Connection {
     pub(super) fn running(&self) -> bool {
         self.child.is_some()
     }
-    pub(super) fn toggle(&mut self, proxy_only: bool) -> std::io::Result<()> {
+    pub(super) fn toggle(&mut self, proxy_only: bool, protocol: &str, country: &str) -> std::io::Result<()> {
         #[cfg(debug_assertions)]
         if let Some(path)=std::env::var_os("GARLIC_UI_TRACE") {
             if let Ok(mut log)=std::fs::OpenOptions::new().append(true).create(true).open(path) {
@@ -44,15 +45,28 @@ impl Connection {
             return Ok(());
         }
         let path = std::env::current_exe()?.with_file_name("garlic-internal-network.exe");
-        let mut child = Command::new(path)
-            .args([
-                "trusttunnel",
-                if proxy_only {
-                    "desktop-proxy"
-                } else {
-                    "desktop"
-                },
-            ])
+        let mut command = Command::new(path);
+        if protocol == "garlic" {
+            command.args(["garlic-desktop", if proxy_only { "proxy" } else { "system" }, country]);
+            self.protocol = "Garlic".into();
+        } else if protocol == "dev" {
+            command.args(["trusttunnel", if proxy_only { "dev-proxy" } else { "dev" }]);
+            self.protocol = "Dev Connection".into();
+        } else if protocol == "trust" {
+            match country {
+                "auto" => (),
+                "de" => { command.env("GARLIC_STORAGE_URLS", "https://s1.cs2u.ru:8443,https://s2.cs2u.ru:8443"); }
+                "nl" => { command.env("GARLIC_STORAGE_URLS", "https://212.34.147.227:8443,https://s3.cs2u.ru:8443"); }
+                "ru" => (),
+                _ => return Err(std::io::Error::other("Неизвестная страна маршрута.")),
+            }
+            command.args(["trusttunnel", if proxy_only { "native-proxy" } else { "native" }]);
+            if country == "ru" { command.arg("ru"); }
+            self.protocol = "TrustTunnel".into();
+        } else {
+            return Err(std::io::Error::other("Неизвестный протокол подключения."));
+        }
+        let mut child = command
             .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -78,6 +92,9 @@ impl Connection {
                     Ok(line) => {
                         if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
                             if !self.stopping && event["state"] == "ready" {
+                                if event["route"] == "personal-https-reserve" {
+                                    self.protocol = "Резерв HTTPS".into();
+                                }
                                 self.host = event["host"].as_str().map(str::to_owned);
                             }
                         }
@@ -94,6 +111,16 @@ impl Connection {
         self.stopping = false;
         failed.then(||"Не удалось подключиться. Проверьте подписку, доступ к выходу и права на создание сетевого адаптера.".into())
     }
+}
+
+pub(super) fn install_reserve(file: &std::path::Path) -> std::io::Result<String> {
+    let output = Command::new(std::env::current_exe()?.with_file_name("garlic-internal-network.exe"))
+        .args(["trusttunnel", "dev-install"]).arg(file).creation_flags(0x08000000).output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other("Не удалось установить резерв. Проверьте профиль и привязку компьютера к подписке."));
+    }
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    reply["origin"].as_str().map(str::to_owned).ok_or_else(|| std::io::Error::other("Ядро не подтвердило установку профиля."))
 }
 
 pub(super) fn elevate_for_adapter() -> std::io::Result<bool> {

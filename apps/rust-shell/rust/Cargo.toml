@@ -1,6 +1,6 @@
 [package]
 name = "garlic-demo"
-version = "0.3.0"
+version = "0.9.30"
 edition = "2024"
 
 [lib]
@@ -30,6 +30,10 @@ zeroize = "1"
 reqwest = {version = "0.12.28", default-features = false, features = ["blocking","json","rustls-tls"]}
 
 [target.'cfg(target_os = "windows")'.dependencies]
+reqwest = {version = "0.12.28", default-features = false, features = ["blocking","json","rustls-tls"]}
+sha2 = "0.10"
+tempfile = "3"
+raw-window-handle = "0.6"
 tray-icon = { version = "0.21", default-features = false }
 windows-sys = { version = "0.60", features = ["Win32_UI_Controls_Dialogs","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"] }
 

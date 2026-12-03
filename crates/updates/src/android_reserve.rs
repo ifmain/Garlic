@@ -67,7 +67,10 @@ fn verify(bytes: &[u8], publisher: &[u8], ordinary: &str, now: u64) -> Result<An
 
 /// Local publisher overrides and profile-contained keys are never accepted.
 pub fn verify_installed(bytes: &[u8], ordinary: &str, now: u64) -> Result<AndroidReserveProfile, StateError> {
-    let pinned = publisher_key().ok_or("no Android reserve publisher key configured")?;
+    let pinned = match option_env!("GARLIC_RESERVE_PUBLISHER_KEY_B64") {
+        Some(key) => STANDARD.decode(key)?.try_into().map_err(|_| "invalid reserve publisher key length")?,
+        None => publisher_key().ok_or("no Android reserve publisher key configured")?,
+    };
     verify(bytes, &pinned, ordinary, now)
 }
 

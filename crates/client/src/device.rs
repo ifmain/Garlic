@@ -34,6 +34,12 @@ pub struct Devices {
     state: Mutex<State>,
 }
 impl Devices {
+    #[cfg(target_os="android")]
+    pub(crate) fn seed_installation(settings: &Settings, device_id: Uuid) -> Result<(), StateError> {
+        files::edit_or_create(&settings.side("device.json"),
+            || Ok(Lease { device_id, generation: 0, token: String::new(), expires_at: 0 }),
+            |lease| if lease.device_id == device_id { Ok(()) } else { Err("installation identity changed".into()) })
+    }
     pub fn new(api: Api, settings: &Settings) -> Result<Self, StateError> {
         let path = settings.side("device.json");
         let saved = files::edit_or_create(
@@ -66,7 +72,7 @@ impl Devices {
         )?;
         // A legacy lease has no issuer field. Only import it for the single
         // authenticated origin when no per-origin lease history exists.
-        let inherited_origin = if known.is_empty() && !saved.token.is_empty() {
+        let inherited_origin = if known.is_empty() && !saved.token.is_empty() && saved.expires_at > time() {
             let sessions = settings.sessions()?;
             if sessions.entries.len() == 1 {
                 sessions.entries.into_keys().next()

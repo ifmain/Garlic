@@ -4,10 +4,48 @@ use super::{
     *,
 };
 
+enum Permission {
+    Slot(Arc<SlotGate>),
+    #[cfg(windows)]
+    Profile {
+        settings: Settings,
+        signed: Vec<u8>,
+        expires_at: u64,
+        peers: Vec<SocketAddr>,
+        checked: Mutex<Option<(Instant, bool)>>,
+    },
+}
+
+impl Permission {
+    fn allows_https(&self, address: &str) -> bool {
+        match self {
+            Self::Slot(slot) => slot.allows_https(address),
+            #[cfg(windows)]
+            Self::Profile { settings, signed, expires_at, peers, checked } => {
+                if time() >= *expires_at { return false; }
+                let mut cache = checked.lock().unwrap();
+                if let Some((at, ok)) = *cache {
+                    if at.elapsed() < Duration::from_millis(200) { return ok; }
+                }
+                let allowed = super::reserve_profile::read_approval(&settings.side(PROFILE))
+                    .is_ok_and(|bytes| bytes == *signed)
+                    && crate::maintenance::cached(settings).is_ok_and(|nodes|
+                        crate::maintenance::origin_available(address, &nodes) && peers.iter().all(|peer|
+                            crate::maintenance::host_available(&peer.ip().to_string(), &nodes)));
+                *cache = Some((Instant::now(), allowed));
+                allowed
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+const PROFILE: &str = "https-reserve.approved.json";
+
 struct Candidate {
     host: String,
     address: String,
-    gate: Arc<SlotGate>,
+    gate: Arc<Permission>,
     https: Arc<ManagedHttps>,
     addresses: Vec<SocketAddr>,
 }
@@ -34,10 +72,44 @@ impl DesktopReserve {
                     .filter(|addr| proxy_only || addr.is_ipv4() || addr.ip().is_loopback())
                     .take(4)
                     .collect();
-                (!addresses.is_empty()).then_some(Candidate { https, gate, host, address, addresses })
+                (!addresses.is_empty()).then_some(Candidate { https, gate: Arc::new(Permission::Slot(gate)), host, address, addresses })
             })
             .collect();
         Self { candidates, physical: (!proxy_only).then(Default::default) }
+    }
+
+    #[cfg(windows)]
+    fn approved(settings: &Settings, bytes: &[u8]) -> Result<super::reserve_profile::Validated, StateError> {
+        settings.load_effective()?.storage_urls.iter()
+            .find_map(|origin| super::reserve_profile::validate(bytes, origin).ok())
+            .ok_or_else(|| "Проверьте вход, подпись и срок действия профиля резерва.".into())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn install(settings: &Settings, source: &std::path::Path) -> Result<Value, StateError> {
+        let bytes = super::reserve_profile::read_approval(source)?;
+        let doc = Self::approved(settings, &bytes)?;
+        if !settings.sessions()?.entries.get(&doc.ordinary_origin)
+            .is_some_and(|s| !s.token.is_empty() && s.expires_at > time()) {
+            return Err("Для установки профиля войдите в его подписку.".into());
+        }
+        ManagedHttps::new(&doc.reserve_origin, doc.metadata, &settings.side("installation-key.json"))?;
+        garlic_state::save_bytes(&settings.side(PROFILE), &bytes)?;
+        Ok(serde_json::json!({"origin":doc.reserve_origin, "subscription_origin":doc.ordinary_origin, "expires_at":doc.expires_at}))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn from_profile(settings: &Settings, proxy_only: bool) -> Result<Self, StateError> {
+        let bytes = super::reserve_profile::read_approval(&settings.side(PROFILE))?;
+        let doc = Self::approved(settings, &bytes)?;
+        let https = Arc::new(ManagedHttps::new(&doc.reserve_origin, doc.metadata, &settings.side("installation-key.json"))?);
+        let gate = Arc::new(Permission::Profile {
+            settings: Settings { config: settings.config.clone() }, signed: bytes,
+            expires_at: doc.expires_at, peers: doc.addresses.clone(), checked: Default::default(),
+        });
+        let candidate = Candidate { host: doc.reserve_origin.clone(), address: doc.reserve_origin,
+            addresses: doc.addresses, https, gate };
+        Ok(Self { candidates: vec![candidate], physical: (!proxy_only).then(Default::default) })
     }
 
     #[cfg(windows)]
@@ -52,8 +124,15 @@ impl DesktopReserve {
 
     #[cfg(test)]
     pub(super) fn fixture(https: Arc<ManagedHttps>, local: SocketAddr, address: String, gate: Arc<SlotGate>) -> Self {
+        Self::fixture_routes(vec![(https, local, address)], gate)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_routes(routes: Vec<(Arc<ManagedHttps>, SocketAddr, String)>, gate: Arc<SlotGate>) -> Self {
         Self {
-            candidates: vec![Candidate { host: "fixture-only".into(), address, gate, https, addresses: vec![local] }],
+            candidates: routes.into_iter().map(|(https, local, address)| Candidate {
+                host: "fixture-only".into(), address, gate: Arc::new(Permission::Slot(gate.clone())), https, addresses: vec![local]
+            }).collect(),
             #[cfg(windows)]
             physical: None,
         }

@@ -28,6 +28,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
     key: JString,
     id: JString,
     dir: JString,
+    mode: JString,
 ) -> jboolean {
     let run = || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let origin: String = env.get_string(&origin)?.into();
@@ -42,9 +43,43 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
             Err(e) => return Err(e.into()),
         };
         let files = std::path::Path::new(&directory);
-        let reserve = if files.join(garlic_internal_network::ANDROID_RESERVE_APPROVAL_FILE).is_file() {
+        let maintenance: Vec<String> = match std::fs::read(files.join("node-maintenance.json")) {
+            Ok(data) => serde_json::from_slice(&data)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let mode: String = env.get_string(&mode)?.into();
+        if mode == "garlic" || mode == "garlic-ru" {
+            let ingress = mode == "garlic-ru";
+            let mut origins = vec![origin.as_str()];
+            if ingress {
+                for candidate in ["https://t1.cs2u.ru:8443", "https://t2.cs2u.ru:8443"] {
+                    if !origins.contains(&candidate) { origins.push(candidate); }
+                }
+            } else if origin == "https://s1.cs2u.ru:8443" {
+                origins.push("https://s2.cs2u.ru:8443");
+            }
+            origins.retain(|url| garlic_internal_network::maintenance::origin_available(url, &maintenance));
+            if origins.is_empty() { return Err("route under maintenance".into()); }
+            return garlic_internal_network::run_mobile_garlic(fd, files, &origins, ingress, &key, &id, &ca, &STOP, &READY);
+        }
+        let ingress = mode == "trust-ru";
+        let reserve_only = mode == "dev";
+        if !ingress && !reserve_only && mode != "trust" { return Err("unsupported transport".into()); }
+        let vm = env.get_java_vm()?;
+        let logger = env.new_global_ref(&service)?;
+        let record = |message: &str| {
+            if let Ok(mut env) = vm.attach_current_thread() {
+                let logged: jni::errors::Result<()> = env.with_local_frame(4, |env| {
+                    let text = env.new_string(message)?;
+                    env.call_method(logger.as_obj(), "event", "(Ljava/lang/String;)V", &[JValue::Object(&text)])?.v()
+                });
+                if logged.is_err() { let _ = env.exception_clear(); }
+            }
+        };
+        let reserve = if !ingress && files.join(garlic_internal_network::ANDROID_RESERVE_APPROVAL_FILE).is_file() {
             let protect_vm = env.get_java_vm()?;
-            let service = env.new_global_ref(service)?;
+            let service = env.new_global_ref(&service)?;
             let protect: Arc<garlic_internal_network::ProtectSocket> = Arc::new(move |fd| {
                 let Ok(mut env) = protect_vm.attach_current_thread() else { return false; };
                 let ok = env.with_local_frame(16, |env| {
@@ -56,11 +91,17 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
             let signer = crate::ui::android_identity::reserve_signer(env.get_java_vm()?);
             // Invalid, missing, expired or revoked opt-in leaves ordinary
             // networking alone. Never reread trust parameters from the guest.
-            garlic_internal_network::AndroidHttpsReserve::from_approved(files, &origin, signer, protect)
-                .unwrap_or(None)
+            match garlic_internal_network::AndroidHttpsReserve::from_approved(files, &origin, signer, protect) {
+                Ok(profile) => profile,
+                Err(error) if reserve_only => {
+                    record("Профиль резерва не прошёл проверку. Проверьте срок действия, подпись и сервер подписки.");
+                    return Err(error);
+                }
+                Err(_) => None,
+            }
         } else { None };
-        garlic_internal_network::run_android_trusttunnel_with_reserve(
-            fd, &origin, &key, &ca, &id, &STOP, &READY, reserve,
+        garlic_internal_network::run_mobile_route(
+            fd, &origin, &key, &ca, &id, &STOP, &READY, reserve, ingress, reserve_only, &maintenance, &record,
         )
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));

@@ -40,12 +40,42 @@ fn vpn_bootstrap_keeps_usable_routes_and_pins_exchange_socket() {
     assert!(api.exchange_peers("2001:db8::1", 8443).is_err());
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn subscription_login_skips_known_maintenance_before_tls() -> Result<(), StateError> {
+    let dir = std::env::temp_dir().join(format!("garlic-control-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir)?;
+    let settings = Settings { config: dir.join("client.json") };
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    let host = "w3.cs2u.ru";
+    let endpoint = format!("https://{host}:{}", addr.port());
+    settings.save_key("fixture-device-token", vec![endpoint.clone()])?;
+    let cfg = Config { control_urls: vec![endpoint], storage_urls: Vec::new(), ..Config::default() };
+    let mut api = Api::new(&cfg, &settings)?;
+    api.client = Client::builder().no_proxy().resolve(host, addr).timeout(Duration::from_millis(300)).build()?;
+    garlic_state::save(&settings.side("node-maintenance.json"), &["t2"])?;
+    let error = api.admin(&settings, &cfg, "subscription-installation", None).unwrap_err();
+    assert_eq!(error.to_string(), "server under maintenance");
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    garlic_state::save(&settings.side("node-maintenance.json"), &Vec::<String>::new())?;
+    assert!(api.admin(&settings, &cfg, "subscription-installation", None).is_err());
+    assert!(listener.accept().is_ok(), "expected a TLS connection after the node returned");
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Api {
+    #[cfg(target_os = "android")]
+    pub(crate) android_roots: Vec<u8>,
     client: Client,
     pairing: std::sync::Arc<crate::pairing::Pairing>,
     config: Config,
     clock_sample: std::sync::Arc<std::sync::Mutex<Option<(u64, std::time::Instant)>>>,
+    #[cfg(windows)]
+    entry_relay: bool,
     #[cfg(windows)]
     bootstrap: Option<Arc<BTreeMap<String, Vec<SocketAddr>>>>,
 }
@@ -71,6 +101,9 @@ impl Api {
         let initial = request(known.as_ref().map(|p| &p.client).unwrap_or(&self.client)).send();
         match initial {
             Err(e) if crate::pairing::unknown_issuer(&e) => {
+                #[cfg(windows)]
+                if self.entry_relay { return Err(e.into()); }
+
                 let paired = self.paired(endpoint,true)?.ok_or("network CA unavailable")?;
                 Ok(request(&paired.client).send()?)
             }
@@ -80,13 +113,29 @@ impl Api {
 
     pub fn new(cfg: &Config, settings: &Settings) -> Result<Self, StateError> {
         Ok(Self {
+            #[cfg(target_os = "android")]
+            android_roots: Vec::new(),
             client: Self::builder(cfg)?.build()?,
             pairing: std::sync::Arc::new(crate::pairing::Pairing::new(settings)),
             config: cfg.clone(),
             clock_sample: Default::default(),
             #[cfg(windows)]
             bootstrap: None,
+            #[cfg(windows)]
+            entry_relay: false,
         })
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn with_android_roots(cfg: &Config, settings: &Settings, pem: &[u8]) -> Result<Self, StateError> {
+        let mut api = Self::new(cfg, settings)?;
+        let mut builder = Self::builder(cfg)?;
+        for root in reqwest::Certificate::from_pem_bundle(pem)? {
+            builder = builder.add_root_certificate(root);
+        }
+        api.client = builder.build()?;
+        api.android_roots = pem.to_vec();
+        Ok(api)
     }
 
     pub(crate) fn clock_warning(&self) -> Option<&'static str> {
@@ -135,6 +184,20 @@ impl Api {
     pub(crate) fn for_windows_vpn(
         cfg: &mut Config, allow_plugin_only:bool, settings: &Settings,
     ) -> Result<(Self, BTreeSet<Ipv4Addr>), StateError> {
+        Self::windows_routes(cfg, allow_plugin_only, settings, false)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn windows_routes(
+        cfg: &mut Config, allow_plugin_only: bool, settings: &Settings, entry_relay: bool,
+    ) -> Result<(Self, BTreeSet<Ipv4Addr>), StateError> {
+        if entry_relay {
+            cfg.storage_urls = vec!["https://s1.cs2u.ru:8443".into()];
+            cfg.control_urls = cfg.storage_urls.clone();
+        }
+        let maintenance = crate::maintenance::cached(settings)?;
+        cfg.storage_urls.retain(|url| crate::maintenance::origin_available(url, &maintenance));
+        cfg.control_urls.retain(|url| crate::maintenance::origin_available(url, &maintenance));
         use std::net::IpAddr;
 
         let mut bootstrap = BTreeMap::new();
@@ -149,10 +212,11 @@ impl Api {
             if bootstrap.contains_key(host) {
                 continue;
             }
-            let Ok(resolved) = (host, 0).to_socket_addrs() else {
-                continue;
-            };
-            let peers: Vec<_> = resolved
+            let gateways = if entry_relay { vec!["t1.cs2u.ru", "t2.cs2u.ru"] } else { vec![host] };
+            let peers: Vec<_> = gateways.into_iter()
+                .filter(|gateway| crate::maintenance::host_available(gateway, &maintenance))
+                .filter_map(|gateway| (gateway, 0).to_socket_addrs().ok())
+                .flatten()
                 .filter(|peer| peer.is_ipv4() || peer.ip().is_loopback())
                 .collect();
             if peers.is_empty() {
@@ -183,6 +247,7 @@ impl Api {
                 config: cfg.clone(),
                 clock_sample: Default::default(),
                 bootstrap: Some(Arc::new(bootstrap)),
+                entry_relay,
             },
             bypass,
         ))
@@ -208,7 +273,13 @@ impl Api {
         device: Option<&str>,
         body: Option<&Value>,
     ) -> Result<Value, StateError> {
-        let url = format!("{}{path}", origin(endpoint)?);
+        let authority = origin(endpoint)?;
+        #[cfg(windows)]
+        let authority = if self.entry_relay {
+            if authority != "https://s1.cs2u.ru:8443" { return Err("unsupported entry authority".into()); }
+            "https://s1.cs2u.ru:9446".to_owned()
+        } else { authority };
+        let url = format!("{authority}{path}");
         let sent = std::time::Instant::now();
         let response = self.send(endpoint, |client| {
             let mut req = client.request(method.clone(), &url);
@@ -354,6 +425,21 @@ impl Api {
             json!({"ok":true,"origin":endpoint,"account":account,"control_urls":controls,"direct_urls":exits,"network_id":directory["network_id"]}),
         )
     }
+    #[cfg(windows)]
+    pub(crate) fn server_management(&self, settings: &Settings, endpoint: &str, change: Option<Value>) -> Result<Value, StateError> {
+        let endpoint = origin(endpoint)?;
+        let sessions = settings.sessions()?;
+        let session = sessions.entries.get(&endpoint).filter(|s| s.expires_at > time()).ok_or("no current session for this node")?;
+        if let Some(body) = change {
+            self.call(&endpoint, Method::POST, "/v1/infra/maintenance", Some(&session.token), None, Some(&body))?;
+        }
+        let inventory = self.call(&endpoint, Method::GET, "/v1/infra/services", Some(&session.token), None, None)?;
+        let mut view = self.call(&endpoint, Method::GET, "/v1/subscription/me", Some(&session.token), None, None)?;
+        crate::maintenance::remember(settings, &endpoint, &view)?;
+        view["management_origin"] = json!(endpoint);
+        view["inventory"] = inventory;
+        Ok(view)
+    }
     pub fn admin(
         &self,
         settings: &Settings,
@@ -369,7 +455,7 @@ impl Api {
         let store = settings.sessions()?;
         let (method, path) = match op {
             "account" => (Method::GET, "/v1/auth/me"),
-            "subscription" | "subscription-view" => (Method::GET, "/v1/subscription/me"),
+            "subscription" | "subscription-view" | "subscription-installation" => (Method::GET, "/v1/subscription/me"),
             "pair-approve" => (Method::POST, "/v1/subscription/pair/approve"),
             "device-revoke" => (Method::POST, "/v1/subscription/device/revoke"),
             "list" => (Method::GET, "/v1/auth/users"),
@@ -379,6 +465,8 @@ impl Api {
             _ => return Err("unknown administration operation".into()),
         };
         let mut last: StateError = "no saved session".into();
+        #[cfg(windows)]
+        let maintenance = crate::maintenance::cached(settings)?;
         let urls = cfg.control_urls.iter().chain(&cfg.storage_urls);
         for endpoint in urls {
             let Some(session) = store
@@ -389,9 +477,16 @@ impl Api {
                 continue;
             };
             #[cfg(windows)]
-            if op == "subscription-view" {
-                if let Some(view) = crate::subscription_cloud::read(settings, &self.client, endpoint, &session.token) {
-                    return Ok(view);
+            {
+                let offline = !crate::maintenance::origin_available(endpoint, &maintenance);
+                if op == "subscription-view" || (offline && matches!(op, "subscription" | "subscription-installation")) {
+                    if let Some(view) = crate::subscription_cloud::read(settings, &self.client, endpoint, &session.token) {
+                        return Ok(view);
+                    }
+                }
+                if offline {
+                    last = "server under maintenance".into();
+                    continue;
                 }
             }
             #[cfg(windows)]
@@ -406,10 +501,19 @@ impl Api {
             ) {
                 Ok(v) => {
                     #[cfg(windows)]
-                    if op == "subscription-view" {
+                    let v = if op == "subscription-installation" {
+                        self.bind_installation(settings, endpoint, &session.token, v)?
+                    } else { v };
+                    #[cfg(windows)]
+                    if matches!(op, "subscription-installation" | "subscription-view") {
+                        crate::maintenance::remember(settings, endpoint, &v)?;
                         let _ = crate::subscription_cloud::forget(settings);
                         let _ = crate::subscription_cloud::remember(settings, &self.client, endpoint, &session.token, &v);
                     }
+                    #[cfg(windows)]
+                    let mut v = v;
+                    #[cfg(windows)]
+                    if v["manage_servers"] == true { v["management_origin"] = json!(endpoint); }
                     return Ok(match op {
                         "account" => {
                             settings.cache("account-cache.json", &v)?;
@@ -431,7 +535,37 @@ impl Api {
                 }
             }
         }
+        #[cfg(windows)]
+        if op == "subscription-installation" && (
+            last.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout()) ||
+            ["HTTP 502", "HTTP 503", "HTTP 504"].iter().any(|status| last.to_string().contains(status))) {
+            for endpoint in cfg.control_urls.iter().chain(&cfg.storage_urls) {
+                if let Some(session) = store.entries.get(endpoint).filter(|s| s.expires_at > time()) {
+                    if let Some(view) = crate::subscription_cloud::read(settings, &self.client, endpoint, &session.token) {
+                        return Ok(view);
+                    }
+                }
+            }
+        }
         Err(last)
+    }
+
+    #[cfg(windows)]
+    fn bind_installation(&self, settings: &Settings, endpoint: &str, token: &str, mut live: Value) -> Result<Value, StateError> {
+        let devices = live["devices"].as_array().ok_or("invalid subscription response")?;
+        let proof = crate::subscription_pairing::generate(settings)?;
+        let bound = devices.iter().any(|row| row["id"] == proof["id"]);
+        live["current_device_id"] = proof["id"].clone();
+        if bound { return Ok(live); }
+        let name = std::env::var("COMPUTERNAME").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "Garlic Legacy".into());
+        let pair = json!({"code":proof["code"], "name":name});
+        if self.call(endpoint, Method::POST, "/v1/subscription/pair/approve", Some(token), None, Some(&pair)).is_err() {
+            live["enrollment_error"] = json!("Сервер не подтвердил привязку этого компьютера. Проверьте доступ и лимит устройств.");
+            return Ok(live);
+        }
+        let mut updated = self.call(endpoint, Method::GET, "/v1/subscription/me", Some(token), None, None)?;
+        updated["current_device_id"] = proof["id"].clone();
+        Ok(updated)
     }
 
     fn legacy_admin(

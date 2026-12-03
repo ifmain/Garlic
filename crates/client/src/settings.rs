@@ -235,32 +235,8 @@ impl Settings {
         )
     }
     pub fn save_key(&self, key: &str, origins: Vec<String>) -> Result<Value, StateError> {
-        let key = key.trim();
-        if !(1..=128).contains(&key.len()) {
-            return Err("expected an application key between 1 and 128 bytes".into());
-        }
-        let user_id = key
-            .strip_prefix("gu_")
-            .and_then(|value| value.split_once('_'))
-            .filter(|(user, _)| user.len() == 32)
-            .and_then(|(user, _)| Uuid::parse_str(user).ok())
-            .unwrap_or_default();
-        let expires_at = time().saturating_add(31_536_000);
-        // These fields allow older clients to read the local profile. The
-        // coordinator still validates the key, account and lease on requests.
-        let grant = SavedSession {
-            token: key.to_owned(),
-            expires_at,
-            principal: Principal::User {
-                user_id,
-                username: "key-user".into(),
-                role: garlic_relay_data::control::Role::Client,
-            },
-            authority: Authority {
-                owner_id: Uuid::nil(),
-                epoch: 0,
-            },
-        };
+        let (grant, user_id) = SavedSession::from_key(key)?;
+        let expires_at = grant.expires_at;
         let entries = origins
             .iter()
             .map(|url| (url.clone(), grant.clone()))
@@ -327,6 +303,7 @@ impl Settings {
         )?;
         for name in [
             "pairing.json",
+            "https-reserve.approved.json",
             "subscription-download.json",
             "account-cache.json",
             "network.json",
@@ -351,5 +328,37 @@ fn read_default<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result
             Ok(T::default())
         }
         other => other,
+    }
+}
+
+impl SavedSession {
+    pub(crate) fn from_key(key: &str) -> Result<(Self, Uuid), StateError> {
+        let key = key.trim();
+        if !(1..=128).contains(&key.len()) {
+            return Err("expected an application key between 1 and 128 bytes".into());
+        }
+        let user_id = key
+            .strip_prefix("gu_")
+            .and_then(|value| value.split_once('_'))
+            .filter(|(user, _)| user.len() == 32)
+            .and_then(|(user, _)| Uuid::parse_str(user).ok())
+            .unwrap_or_default();
+        let expires_at = time().saturating_add(31_536_000);
+        // These fields allow older clients to read the local profile. The
+        // coordinator still validates the key, account and lease on requests.
+        let grant = SavedSession {
+            token: key.to_owned(),
+            expires_at,
+            principal: Principal::User {
+                user_id,
+                username: "key-user".into(),
+                role: garlic_relay_data::control::Role::Client,
+            },
+            authority: Authority {
+                owner_id: Uuid::nil(),
+                epoch: 0,
+            },
+        };
+        Ok((grant, user_id))
     }
 }

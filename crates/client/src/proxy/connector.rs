@@ -182,6 +182,10 @@ impl Peer {
     }
 
     async fn stream(&self, dest: &str) -> Result<Stream, StateError> {
+        #[cfg(windows)]
+        if self.gate.as_ref().is_some_and(|gate| !gate.available(&self.address)) {
+            return Err("reserve node under maintenance".into());
+        }
         let (h, p) = dest.rsplit_once(':').ok_or("destination requires port")?;
         let host = h.trim_matches(['[', ']']);
         let port: u16 = p.parse()?;
@@ -469,20 +473,37 @@ impl AsyncWrite for GuestStream {
 }
 pub(super) struct SlotGate {
     path: std::path::PathBuf,
+    #[cfg(windows)]
+    maintenance: Option<Settings>,
     cached: std::sync::Mutex<Option<(Instant, Value)>>,
 }
 impl SlotGate {
     pub fn new(path: std::path::PathBuf) -> Self {
         Self {
             path,
+            #[cfg(windows)]
+            maintenance: None,
             cached: Default::default(),
         }
+    }
+    #[cfg(windows)]
+    pub(super) fn with_maintenance(mut self, settings: &Settings) -> Self {
+        self.maintenance = Some(Settings { config: settings.config.clone() });
+        self
+    }
+    #[cfg(windows)]
+    fn available(&self, address: &str) -> bool {
+        self.maintenance.as_ref().is_none_or(|settings| {
+            crate::maintenance::cached(settings).is_ok_and(|nodes| crate::maintenance::origin_available(address, &nodes))
+        })
     }
     pub(super) fn enabled(&self) -> bool {
         self.check(|v| v["enabled"] == true)
     }
     #[cfg(any(windows, test))]
     pub(super) fn allows_https(&self, address: &str) -> bool {
+        #[cfg(windows)]
+        if !self.available(address) { return false; }
         self.check(|v| v["enabled"] == true && v["connections"].as_array().is_some_and(|rows|
             rows.iter().take(24).any(|r| r["kind"] == "https" && r["address"] == address)))
     }
@@ -506,3 +527,24 @@ impl SlotGate {
 #[cfg(all(test, unix, not(target_os = "android")))]
 #[path = "managed_ssh_tests.rs"]
 mod managed_ssh_tests;
+
+#[cfg(all(test, windows))]
+#[test]
+fn reserve_observes_maintenance_changes_after_loading() {
+    let dir = std::env::temp_dir().join(format!("garlic-maintenance-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let settings = Settings { config: dir.join("client.json") };
+    let address = "https://w3.cs2u.ru:8443";
+    let path = dir.join("slot.json");
+    garlic_state::save(&path, &serde_json::json!({
+        "enabled": true, "connections": [{"kind":"https","address":address}]
+    })).unwrap();
+    let gate = SlotGate::new(path).with_maintenance(&settings);
+    for (nodes, allowed) in [(vec![], true), (vec!["t2"], false), (vec![], true)] {
+        garlic_state::save(&settings.side("node-maintenance.json"), &nodes).unwrap();
+        assert_eq!(gate.allows_https(address), allowed);
+        assert_eq!(gate.available("ssh://194.87.111.169:22"), allowed);
+        assert!(gate.available("ssh://s3.cs2u.ru:22"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

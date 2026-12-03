@@ -11,6 +11,17 @@ use super::super::reserve_proof::SignedReserveProof;
 #[cfg(any(target_os = "android", test))]
 use super::super::reserve_proof::AndroidReserveSigner;
 
+#[derive(Debug)]
+struct IssuerDenied;
+
+impl std::fmt::Display for IssuerDenied {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("reserve issuer denied device access")
+    }
+}
+
+impl std::error::Error for IssuerDenied {}
+
 const USERNAME: &str = "garlic-reserve";
 const TOKEN_PREFIX: &str = "garlic-http1_";
 
@@ -260,13 +271,15 @@ impl ManagedHttps {
             "expires_at": expires,
             "signature": URL_SAFE_NO_PAD.encode(proof.signature),
         }))?;
-        let request = format!("POST /v1/reserve/http/issue HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        let request = format!("POST /v1/reserve/http/issue HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             self.authority, proof.len());
         stream.write_all(request.as_bytes()).await?;
         stream.write_all(&proof).await?;
         let head = headers(&mut stream).await?;
-        if status(&head) != Some(200) {
-            return Err("managed HTTPS issuer did not grant access".into());
+        match status(&head) {
+            Some(200) => {}
+            Some(401 | 403) => return Err(IssuerDenied.into()),
+            _ => return Err("managed HTTPS issuer did not grant access".into()),
         }
         let (mut length, mut no_store) = (None, false);
         for (name, value) in head.lines().skip(1).filter_map(|line| line.split_once(':')) {
@@ -326,7 +339,10 @@ impl ManagedHttps {
                 cache.cool_until = None;
                 Ok(grant)
             }
-            _ => Err("managed HTTPS grant unavailable".into()),
+            Ok(Err(error)) if error.is::<IssuerDenied>() =>
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, IssuerDenied).into()),
+            Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "reserve issuer timed out").into()),
+            Ok(Err(error)) => Err(error),
         }
     }
 
@@ -437,7 +453,9 @@ mod tests {
             )?;
             assert!(wrong_pin.grant(None).await.is_err());
             let wrong_audience = make("loopback-other/http", &leaf)?;
-            assert!(wrong_audience.grant(None).await.is_err());
+            let refusal = wrong_audience.grant(None).await.err().expect("issuer must reject the proof");
+            assert_eq!(refusal.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+                       Some(std::io::ErrorKind::PermissionDenied));
             let peer = make("loopback-test/http", &leaf)?;
             async fn echo(peer: &ManagedHttps, destination: &str) -> Result<(),StateError> {
                 let mut stream = peer.connect(destination).await?;
@@ -467,6 +485,49 @@ mod tests {
                 "enabled": true, "connections":[{"kind":"https","address":address}]
             }).to_string())?;
             let daemon: SocketAddr = format!("127.0.0.1:{}",url.port_or_known_default().unwrap()).parse()?;
+            #[cfg(windows)]
+            {
+                let settings = crate::settings::Settings { config: gate_file.with_extension("client") };
+                let _status_cleanup = RemoveOnlyFixture(settings.side("node-maintenance.json"));
+                let primary = "https://w3.cs2u.ru:8443";
+                let alternate = "https://s3.cs2u.ru:8443";
+                std::fs::write(&gate_file, serde_json::json!({"enabled":true, "connections":[
+                    {"kind":"https","address":primary},{"kind":"https","address":alternate}
+                ]}).to_string())?;
+                let gate = Arc::new(SlotGate::new(gate_file.clone()).with_maintenance(&settings));
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+                let observed = listener.local_addr()?;
+                let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let count = accepts.clone();
+                let observer = tokio::spawn(async move {
+                    while let Ok((mut input, _)) = listener.accept().await {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::spawn(async move {
+                            let mut output = tokio::net::TcpStream::connect(daemon).await?;
+                            tokio::io::copy_bidirectional(&mut input, &mut output).await
+                        });
+                    }
+                });
+                let routes = crate::proxy::DesktopReserve::fixture_routes(vec![
+                    (Arc::new(make("loopback-test/http", &leaf)?), observed, primary.to_owned()),
+                    (Arc::new(make("loopback-test/http", &leaf)?), daemon, alternate.to_owned())
+                ], gate);
+                for offline in [false, true, false] {
+                    let nodes = if offline { vec!["t2"] } else { Vec::new() };
+                    garlic_state::save(&settings.side("node-maintenance.json"), &nodes)?;
+                    let before = accepts.load(std::sync::atomic::Ordering::SeqCst);
+                    let mut stream = routes.open(&destination).await?;
+                    stream.write_all(b"maintenance-cycle").await?;
+                    let mut echoed = [0;17];
+                    stream.read_exact(&mut echoed).await?;
+                    assert_eq!(&echoed,b"maintenance-cycle");
+                    assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst) == before, offline);
+                }
+                observer.abort();
+                std::fs::write(&gate_file, serde_json::json!({"enabled":true,"connections":[
+                    {"kind":"https","address":address}
+                ]}).to_string())?;
+            }
             let reserve = Arc::new(crate::proxy::DesktopReserve::fixture(
                 Arc::new(peer), daemon, address.clone(),
                 Arc::new(SlotGate::new(gate_file.clone())),

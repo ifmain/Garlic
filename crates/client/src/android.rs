@@ -326,3 +326,49 @@ pub unsafe extern "system" fn Java_org_garlic_client_ModuleCanvas_tick(env:*mut 
 }
 #[no_mangle]
 pub extern "system" fn Java_org_garlic_client_ModuleCanvas_close(_: *mut JNIEnv,_:jclass){crate::plugin_view::garlic_view_close();}
+
+#[cfg(target_os = "android")]
+pub fn run_mobile_garlic(
+    fd: i32, files: &Path, origins: &[&str], ingress: bool, key: &str, device_id: &str, pem: &[u8],
+    stop: &AtomicBool, ready: &AtomicBool,
+) -> Result<(), StateError> {
+    let endpoints = origins.iter().map(|origin| crate::settings::origin(origin)).collect::<Result<Vec<_>, _>>()?;
+    if endpoints.is_empty() || endpoints.iter().any(|url| !url.starts_with("https://")) {
+        return Err("Garlic requires an HTTPS coordinator".into());
+    }
+    let dir = files.join("garlic");
+    std::fs::create_dir_all(&dir)?;
+    let settings = Settings { config: dir.join("client.json") };
+    crate::device::Devices::seed_installation(&settings, uuid::Uuid::parse_str(device_id)?)?;
+    let mut cfg = settings.load()?;
+    cfg.storage_urls.clear();
+    cfg.control_urls.clear();
+    if ingress {
+        cfg.mode = "ru".into();
+        cfg.control_urls = endpoints;
+    } else {
+        cfg.mode = "direct".into();
+        cfg.storage_urls = endpoints;
+    }
+    let api = Api::with_android_roots(&cfg, &settings, pem)?;
+    let (session, _) = crate::settings::SavedSession::from_key(key)?;
+    let signal = Arc::new(AtomicBool::new(false));
+    let proxy_stop = signal.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new().name("garlic-mobile-proxy".into()).spawn(move || {
+        proxy::serve_inner(&settings, &cfg, api, "127.0.0.1:0".parse()?, proxy_stop, Some(tx), None, Some(session))
+    })?;
+    let result = (|| -> Result<(), StateError> {
+        let address = rx.recv_timeout(Duration::from_secs(10))?;
+        let tun = crate::tunnel::android(fd, address)?;
+        ready.store(true, Ordering::Release);
+        while !stop.load(Ordering::Acquire) && !worker.is_finished() && tun.active() {
+            thread::sleep(Duration::from_millis(100));
+        }
+        tun.shutdown()
+    })();
+    signal.store(true, Ordering::Release);
+    ready.store(false, Ordering::Release);
+    worker.join().map_err(|_| "Garlic proxy thread terminated")??;
+    result
+}

@@ -12,17 +12,27 @@ use std::{
 
 #[derive(Deserialize)]
 pub(super) struct Subscription {
-    #[serde(skip)]
-    pub(super) enrollment_error: Option<&'static str>,
+    #[serde(default)]
+    pub(super) manage_servers: bool,
+    #[serde(default)]
+    pub(super) management_origin: Option<String>,
+    #[serde(default)]
+    pub(super) inventory: Option<Value>,
+    #[serde(default)]
+    pub(super) enrollment_error: Option<String>,
+    #[serde(default)]
+    pub(super) current_device_id: Option<String>,
     display_name: String,
     device_limit: Option<u64>,
-    devices: Vec<Device>,
+    pub(super) devices: Vec<Device>,
+    #[serde(default)]
+    pub(super) maintenance_nodes: Option<Vec<String>>,
     #[serde(default)]
     source: Option<String>,
 }
 #[derive(Deserialize)]
-struct Device {
-    id: String,
+pub(super) struct Device {
+    pub(super) id: String,
     name: String,
 }
 
@@ -39,6 +49,7 @@ pub(super) enum Operation {
     #[cfg(windows)] Login(String,String),
     Read,
     Revoke(String),
+    Infra { origin: String, change: Option<(String, bool)> },
     Approve { name: String, code: String },
 }
 
@@ -57,6 +68,14 @@ fn read_subscription(operation: Operation) -> Result<Subscription, &'static str>
     let path = std::env::current_exe()
         .map_err(|_| "Не удалось определить путь к Garlic.")?
         .with_file_name("garlic-internal-network.exe");
+    if let Operation::Infra { origin, change } = &operation {
+        let mut query = Command::new(&path);
+        query.args(["infra", origin]);
+        if let Some((node, enabled)) = change { query.args([node.as_str(), if *enabled {"on"} else {"off"}]); }
+        let output = query.creation_flags(0x08000000).stdin(Stdio::null()).output().map_err(|_| "Не удалось запустить Garlic.")?;
+        if !output.status.success() { return Err("Не удалось получить подтверждение от сервера."); }
+        return serde_json::from_slice(&output.stdout).map_err(|_| "Не удалось прочитать состояние служб.");
+    }
     if let Operation::Login(origin, key) = &operation {
         if !origin.starts_with("https://") {return Err("Введите HTTPS-адрес Garlic.")}
         let mut child=Command::new(&path).args(["connect", origin,"--key-stdin"])
@@ -105,7 +124,7 @@ fn read_subscription(operation: Operation) -> Result<Subscription, &'static str>
     let mut query = Command::new(path);
     query.arg("subscription");
     if read_only {
-        query.arg("view");
+        query.arg("installation");
     }
     let output = query
         .stdin(Stdio::null())
@@ -142,6 +161,61 @@ pub(super) fn input(ui: &mut Ui, p: Palette, field: TextEdit<'_>) {
 }
 
 impl Demo {
+    pub(super) fn poll_registry(&mut self) {
+        if let RegistryView::Loading(receive) = &self.registry {
+            match receive.try_recv() {
+                Ok(Ok(data)) => self.registry = RegistryView::Ready(data),
+                Ok(Err(message)) => self.registry = RegistryView::Failed(message),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.registry = RegistryView::Failed("Не удалось прочитать подписку.")
+                }
+                Err(mpsc::TryRecvError::Empty) => (),
+            }
+        }
+    }
+
+    pub(super) fn server_settings(&mut self, ui: &mut Ui) {
+        if self.flag("signedOut") { return; }
+        if matches!(self.registry, RegistryView::Idle) { self.load_registry(ui.ctx(), Operation::Read); }
+        self.poll_registry();
+        let RegistryView::Ready(sub) = &self.registry else { return };
+        let Some(origin) = sub.management_origin.as_ref().filter(|_| sub.manage_servers) else { return };
+        let p = self.palette;
+        let mut operation = None;
+        ui.collapsing("Управление серверами", |ui| {
+            label(ui, origin, 14.0, p.muted, false);
+            if button(ui, p, "Обновить состояние служб", ButtonKind::Secondary).clicked() {
+                operation = Some(Operation::Infra { origin: origin.clone(), change: None });
+            }
+            if let Some(inventory) = &sub.inventory {
+                if let Some(rows) = inventory["services"].as_array() {
+                    for row in rows {
+                        let state = match row["state"].as_str() {
+                            Some("active") => "Работает", Some("inactive") => "Остановлена",
+                            Some("failed") => "Ошибка", Some("unknown") | None => "Нет данных", Some(other) => other,
+                        };
+                        label(ui, format!("{} · {} · {state}", row["name"].as_str().unwrap_or("Служба"), row["source"].as_str().unwrap_or("")), 14.0, p.text, false);
+                    }
+                }
+                if let Some(leases) = inventory["device_leases"].as_bool() {
+                    label(ui, if leases {"Проверка сессий устройств включена"} else {"Проверка сессий устройств выключена"}, 14.0, p.muted, false);
+                }
+            }
+            if let Some(nodes) = &sub.maintenance_nodes {
+                for node in ["t1","t2","s1","s2","s3"] {
+                    let active = nodes.iter().any(|id| id == node);
+                    ui.horizontal_wrapped(|ui| {
+                        label(ui, node.to_uppercase(), 15.0, p.text, true);
+                        if button(ui, p, if active {"Вернуть в работу"} else {"На обслуживание"}, ButtonKind::Quiet).clicked() {
+                            operation = Some(Operation::Infra { origin: origin.clone(), change: Some((node.into(), !active)) });
+                        }
+                    });
+                }
+            }
+        });
+        if let Some(op) = operation { self.load_registry(ui.ctx(), op); }
+    }
+
     pub(super) fn load_registry(&mut self, ctx: &Context, operation: Operation) {
         #[cfg(target_os = "android")]
         let Some(access) = self.mobile_login.session.clone() else {
@@ -223,16 +297,7 @@ impl Demo {
         if matches!(self.registry, RegistryView::Idle) {
             self.load_registry(ui.ctx(), Operation::Read);
         }
-        if let RegistryView::Loading(receive) = &self.registry {
-            match receive.try_recv() {
-                Ok(Ok(data)) => self.registry = RegistryView::Ready(data),
-                Ok(Err(message)) => self.registry = RegistryView::Failed(message),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.registry = RegistryView::Failed("Не удалось прочитать подписку.")
-                }
-                Err(mpsc::TryRecvError::Empty) => (),
-            }
-        }
+        self.poll_registry();
         #[cfg(target_os = "android")]
         let can_manage = self
             .mobile_login
@@ -243,52 +308,47 @@ impl Demo {
         let can_manage = true;
         match &self.registry {
             RegistryView::Ready(sub) => {
-                if let Some(error) = sub.enrollment_error { label(ui, format!("Привязка этого устройства: {error}"), 14.0, p.text, false); }
+                if let Some(error) = sub.enrollment_error.as_deref() { label(ui, format!("Привязка этого устройства: {error}"), 14.0, p.text, false); }
                 let count = sub.devices.len();
-                let panel = Color32::from_gray(34);
-                let ink = Color32::from_gray(247);
-                let secondary = Color32::from_gray(200);
-                Frame::new()
-                    .fill(panel)
-                    .corner_radius(20)
-                    .inner_margin(20)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        label(ui, &sub.display_name, 16.0, secondary, true);
-                        ui.horizontal_wrapped(|ui| {
-                            label(ui, count.to_string(), 40.0, ink, true);
-                            let suffix = sub
-                                .device_limit
-                                .map_or_else(|| "· без лимита".to_owned(), |n| format!("из {n}"));
-                            label(ui, suffix, 18.0, secondary, false);
-                        });
+                let devices_page = self.page == Page::Devices;
+                let usage = match sub.device_limit {
+                    Some(limit) => format!("{count} из {limit} устройств"),
+                    None => format!("Устройства: {count} · без лимита"),
+                };
+                Frame::new().fill(p.surface).corner_radius(14).inner_margin(16).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if devices_page {
+                        label(ui, &usage, 17.0, p.text, true);
                         if let Some(limit) = sub.device_limit.filter(|n| *n > 0) {
-                            let (track, _) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 6.0),
-                                Sense::hover(),
-                            );
-                            ui.painter().rect_filled(track, 3, Color32::from_gray(70));
-                            let used = (count as f32 / limit as f32).min(1.0);
-                            if used > 0.0 {
-                                let filled = Rect::from_min_size(
-                                    track.min,
-                                    vec2(track.width() * used, track.height()),
-                                );
-                                ui.painter().rect_filled(filled, 3, ink);
+                            let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+                            ui.painter().rect_filled(track, 2, p.line);
+                            let fraction = (count as f32 / limit as f32).min(1.0);
+                            if fraction > 0.0 {
+                                let filled = Rect::from_min_size(track.min, vec2(track.width() * fraction, 4.0));
+                                ui.painter().rect_filled(filled, 2, p.accent);
                             }
                         }
-                        label(ui, "Привязано устройств", 14.0, secondary, false);
-                    });
+                    } else {
+                        label(ui, "Профиль подписки", 13.0, p.muted, false);
+                        label(ui, &sub.display_name, 22.0, p.text, true);
+                        label(ui, &usage, 14.0, p.muted, false);
+                    }
+                });
                 ui.add_space(12.0);
                 if sub.source.as_deref() == Some("object_storage") {
                     label(ui, "Из зашифрованной копии подписки", 13.0, p.muted, false);
+                }
+                if let Some(nodes) = sub.maintenance_nodes.as_ref().filter(|nodes| self.page == Page::Subscription && !nodes.is_empty()) {
+                    let names = nodes.join(", ").to_uppercase();
+                    label(ui, format!("На обслуживании: {names}"), 14.0, p.text, false);
                 }
                 if self.page == Page::Devices {
                     if sub.devices.is_empty() {
                         label(ui, "Пока нет привязанных устройств", 15.0, p.muted, false);
                     }
                     for device in &sub.devices {
-                        detail_row(ui, p, Some("devices"), &device.name, "", |ui| {
+                        let current = sub.current_device_id.as_deref() == Some(device.id.as_str());
+                        detail_row(ui, p, Some("devices"), &device.name, if current { "Это устройство" } else { "" }, |ui| {
                             if can_manage && button(ui, p, "Отозвать", ButtonKind::Quiet).clicked()
                             {
                                 self.confirm = Some(Confirm::RevokeDevice {

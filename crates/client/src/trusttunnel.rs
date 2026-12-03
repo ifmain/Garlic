@@ -171,8 +171,13 @@ mod managed;
 pub(super) fn run(args: &[&str]) -> Result<Value, StateError> {
     #[cfg(windows)]
     match args {
-        ["desktop"] => return managed::desktop(false),
-        ["desktop-proxy"] => return managed::desktop(true),
+        ["dev-install", path] => return DesktopReserve::install(&crate::settings::Settings::locate()?, std::path::Path::new(path)),
+        [scope @ ("dev" | "dev-proxy")] => return managed::dev(scope.ends_with("-proxy")),
+        [scope @ ("native" | "native-proxy" | "desktop" | "desktop-proxy"), tail @ ..]
+            if tail.is_empty() || tail == ["ru"] =>
+        {
+            return managed::desktop(scope.ends_with("-proxy"), !tail.is_empty(), scope.starts_with("desktop"));
+        }
         _ => {}
     }
     let (http3, args) = match args {

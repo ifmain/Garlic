@@ -26,7 +26,7 @@ final class GarlicUpdate {
         conn.setRequestProperty("User-Agent", "Garlic-Android-Updater");
         return conn;
     }
-    static void start(Activity activity) {
+    static void start(Activity activity, boolean includePrereleases) {
         if (!busy.compareAndSet(false, true)) return;
         Toast.makeText(activity, "Проверяем обновления…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
@@ -39,30 +39,50 @@ final class GarlicUpdate {
                     copy(input, data, 4L << 20, null);
                 } finally { index.disconnect(); }
                 JSONArray releases = new JSONArray(data.toString("UTF-8"));
+                JSONObject selected = null;
+                String selectedVersion = installed.versionName;
+                String selectedTag = null;
                 for (int i = 0; i < releases.length(); i++) {
                     JSONObject release = releases.getJSONObject(i);
-                    if (release.optBoolean("draft")) continue;
+                    if (release.optBoolean("draft") || (!includePrereleases && release.optBoolean("prerelease"))) continue;
                     String tag = release.getString("tag_name");
                     if (!tag.matches("alpha-[0-9]+[.][0-9]+[.][0-9]+")) continue;
+                    String version = tag.substring(6);
+                    if (!newer(version, selectedVersion)) continue;
                     JSONArray assets = release.getJSONArray("assets");
                     for (int j = 0; j < assets.length(); j++) {
                         JSONObject asset = assets.getJSONObject(j);
-                        if (!"garlic-alpha.apk".equals(asset.getString("name"))) continue;
-                        String version = tag.substring(6);
-                        if (!newer(version, installed.versionName)) continue;
-                        activity.runOnUiThread(() -> {
-                            if (activity.isFinishing() || activity.isDestroyed()) return;
-                            new AlertDialog.Builder(activity).setTitle("Garlic " + version)
-                                .setMessage("Скачать и установить обновление?")
-                                .setNegativeButton("Позже", null)
-                                .setPositiveButton("Обновить", (dialog, which) -> download(activity, installed, tag, asset)).show();
-                        });
-                        return;
+                        if (!"garlic-alpha.apk".equals(asset.optString("name"))) continue;
+                        selected = asset;
+                        selectedTag = tag;
+                        selectedVersion = version;
+                        break;
                     }
                 }
-                message(activity, "Установлена актуальная версия.");
-            } catch (Exception e) { message(activity, "Не удалось проверить обновления: " + e.getMessage()); }
-            finally { busy.set(false); }
+                if (selected == null) {
+                    busy.set(false);
+                    message(activity, "Для выбранного канала обновлений нет.");
+                    return;
+                }
+                final JSONObject asset = selected;
+                final String tag = selectedTag;
+                activity.runOnUiThread(() -> {
+                    if (activity.isFinishing() || activity.isDestroyed()) {
+                        busy.set(false);
+                        return;
+                    }
+                    AlertDialog prompt = new AlertDialog.Builder(activity).setTitle("Garlic " + tag.substring(6))
+                        .setMessage("Скачать и установить обновление?")
+                        .setNegativeButton("Позже", (dialog, which) -> busy.set(false))
+                        .setPositiveButton("Обновить", (dialog, which) -> download(activity, installed, tag, asset))
+                        .create();
+                    prompt.setOnCancelListener(dialog -> busy.set(false));
+                    prompt.show();
+                });
+            } catch (Exception e) {
+                busy.set(false);
+                message(activity, "Не удалось проверить обновления: " + e.getMessage());
+            }
         }, "garlic-update-check").start();
     }
     private static boolean newer(String candidate, String installed) {
@@ -86,7 +106,6 @@ final class GarlicUpdate {
         return total;
     }
     private static void download(Activity activity, PackageInfo installed, String tag, JSONObject asset) {
-        if (!busy.compareAndSet(false, true)) return;
         message(activity, "Скачиваем обновление…");
         new Thread(() -> {
             File tmp = new File(activity.getCacheDir(), "garlic-update.part");

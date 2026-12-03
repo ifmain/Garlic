@@ -5,12 +5,16 @@ use super::{
 };
 
 pub const APPROVAL_FILE: &str = "android-https-reserve.approved.json";
-const APPROVAL_LIMIT: usize = 24 * 1024;
+use super::reserve_profile::{read_approval, validate};
 
 pub type ProtectSocket = dyn Fn(std::os::fd::RawFd) -> bool + Send + Sync + 'static;
 
 struct InstalledApproval {
     path: std::path::PathBuf,
+    #[cfg(target_os = "android")]
+    reserve_origin: String,
+    #[cfg(target_os = "android")]
+    addresses: Vec<SocketAddr>,
     bytes: Vec<u8>,
     expires_at: u64,
     checked: std::sync::Mutex<Option<(Instant, bool)>>,
@@ -23,15 +27,6 @@ fn approval_path(app_files: &std::path::Path) -> Result<std::path::PathBuf, Stat
     Ok(app_files.join(APPROVAL_FILE))
 }
 
-fn read_approval(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?.take((APPROVAL_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > APPROVAL_LIMIT {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "oversize Android reserve approval"));
-    }
-    Ok(bytes)
-}
-
 impl InstalledApproval {
     fn active(&self) -> bool {
         if time() >= self.expires_at { return false; }
@@ -40,8 +35,23 @@ impl InstalledApproval {
             if at.elapsed() < Duration::from_millis(200) { return ok; }
         }
         let ok = read_approval(&self.path).is_ok_and(|current| current == self.bytes);
+        #[cfg(target_os = "android")]
+        let ok = ok && self.available();
         *cache = Some((Instant::now(), ok));
         ok
+    }
+
+    #[cfg(target_os = "android")]
+    fn available(&self) -> bool {
+        let path = self.path.with_file_name("node-maintenance.json");
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(error) => return error.kind() == io::ErrorKind::NotFound,
+        };
+        serde_json::from_slice::<Vec<String>>(&data).is_ok_and(|nodes| {
+            crate::maintenance::origin_available(&self.reserve_origin, &nodes) &&
+                self.addresses.iter().all(|peer| crate::maintenance::host_available(&peer.ip().to_string(), &nodes))
+        })
     }
 }
 
@@ -51,40 +61,6 @@ pub struct AndroidReserveApproval {
     ordinary_origin: String,
     reserve_origin: String,
     expires_at: u64,
-}
-
-struct Validated {
-    ordinary_origin: String,
-    reserve_origin: String,
-    expires_at: u64,
-    addresses: Vec<SocketAddr>,
-    metadata: super::connector::managed_https::Metadata,
-}
-
-fn validate(bytes: &[u8], expected_primary: &str) -> Result<Validated, StateError> {
-    use super::connector::managed_https::Metadata;
-    let ordinary_origin = crate::settings::origin(expected_primary)?;
-    if !ordinary_origin.starts_with("https://") {
-        return Err("Android reserve requires an HTTPS primary".into());
-    }
-    let doc = release_cache::android_reserve::verify_installed(bytes, &ordinary_origin, time())?;
-    let reserve_origin = crate::settings::origin(&doc.reserve_origin)?;
-    if reserve_origin != doc.reserve_origin || reserve_origin == ordinary_origin {
-        return Err("invalid Android reserve origin".into());
-    }
-    let url = url::Url::parse(&reserve_origin)?;
-    if url.scheme() != "https" {
-        return Err("Android reserve requires HTTPS".into());
-    }
-    if let Some(literal) = url.host_str().and_then(|s| s.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok()) {
-        if doc.addresses.as_slice() != [literal] {
-            return Err("Android reserve address differs from literal origin".into());
-        }
-    }
-    let port = url.port_or_known_default().filter(|&port| port != 0).ok_or("missing Android reserve port")?;
-    let addresses = doc.addresses.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
-    let metadata = Metadata { audience: doc.audience, ca_der: doc.ca_der, leaf_der: doc.leaf_der };
-    Ok(Validated { ordinary_origin, reserve_origin, expires_at: doc.expires_at, addresses, metadata })
 }
 
 impl AndroidReserveApproval {
@@ -154,7 +130,8 @@ impl AndroidHttpsReserve {
         Ok(Some(Self {
             ordinary: doc.ordinary_origin,
             https,
-            approval: Arc::new(InstalledApproval { path, bytes, expires_at: doc.expires_at, checked: Default::default() }),
+            approval: Arc::new(InstalledApproval { path, bytes, expires_at: doc.expires_at,
+                reserve_origin: doc.reserve_origin, addresses: doc.addresses.clone(), checked: Default::default() }),
             dial: FixedDial { addresses: doc.addresses, protect: Some(protect) },
         }))
     }
@@ -170,6 +147,10 @@ impl AndroidHttpsReserve {
         Ok(Self {
             https,
             approval: Arc::new(InstalledApproval {
+                #[cfg(target_os = "android")]
+                reserve_origin: format!("https://{address}"),
+                #[cfg(target_os = "android")]
+                addresses: vec![address],
                 path, bytes, expires_at: time() + 60, checked: Default::default(),
             }),
             dial: FixedDial { addresses: vec![address], protect: Some(protect) },
@@ -181,7 +162,17 @@ impl AndroidHttpsReserve {
 
     pub(crate) async fn confirm(&self) -> Result<(), StateError> {
         if !self.approval.active() { return Err("Android reserve approval inactive".into()); }
-        self.https.confirm(&self.dial).await?;
+        if let Err(first) = self.https.confirm(&self.dial).await {
+            // Android can reset a protected socket while the new VPN becomes active.
+            // Wait out the issuer cooldown, then sign a fresh challenge on the same endpoint.
+            let interrupted = first.downcast_ref::<io::Error>().is_some_and(|e| matches!(
+                e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+            ));
+            if !interrupted { return Err(first); }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if !self.approval.active() { return Err("Android reserve approval inactive".into()); }
+            self.https.confirm(&self.dial).await?;
+        }
         if !self.approval.active() { return Err("Android reserve approval inactive".into()); }
         Ok(())
     }

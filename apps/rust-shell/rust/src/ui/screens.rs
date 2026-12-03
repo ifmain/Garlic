@@ -7,6 +7,41 @@ const PERMISSIONS: &[(&str, &str)] = &[
 ];
 const POLICIES: &[(&str, &str)] = &[("vpn", "Всегда через VPN"), ("direct", "Всегда напрямую")];
 
+#[cfg(any(windows, target_os = "android"))]
+fn route_hint<'a>(country: &str, protocol: &str, hint: &'a str, maintenance: &[String]) -> (std::borrow::Cow<'a, str>, bool) {
+    let nodes: &[&str] = match country {
+        "de" => &["s1", "s2"],
+        "nl" => &["s3"],
+        "ru" if protocol == "trust" => &["t1", "t2", "s1"],
+        "ru" => &["t1", "t2"],
+        _ => return (hint.into(), true),
+    };
+    let offline = |node: &str| maintenance.iter().any(|id| id == node);
+    let affected: Vec<_> = nodes.iter().filter(|node| offline(node)).map(|node| node.to_uppercase()).collect();
+    if affected.is_empty() {
+        return (hint.into(), true);
+    }
+    let unavailable = affected.len() == nodes.len() || (country == "ru" &&
+        ((offline("t1") && offline("t2")) || (protocol == "trust" && offline("s1"))));
+    (format!("{hint} · На обслуживании: {}", affected.join(", ")).into(), !unavailable)
+}
+
+#[cfg(all(test, any(windows, target_os = "android")))]
+mod route_hint_tests {
+    use super::*;
+    #[test]
+    fn maintenance_respects_alternative_entries_and_exits() {
+        let offline = vec!["t1".into(), "s1".into()];
+        let (hint, available) = route_hint("de", "trust", "", &offline);
+        assert!(available && hint.contains("S1"));
+        assert!(!route_hint("ru", "trust", "", &offline).1);
+        assert!(route_hint("ru", "garlic", "", &offline).1);
+        assert!(!route_hint("ru", "garlic", "", &["t1".into(),"t2".into()]).1);
+        assert!(!route_hint("nl", "trust", "", &["s3".into()]).1);
+        assert!(route_hint("nl", "trust", "", &[]).1);
+    }
+}
+
 impl Demo {
     pub(super) fn show_page(&mut self, ui: &mut Ui, compact: bool) {
         let p = self.palette;
@@ -22,7 +57,7 @@ impl Demo {
                 Page::Logs => "События текущего сеанса",
                 Page::Profile => "Профили и вход в подписку",
                 Page::Appearance => "Тема приложения",
-                Page::Updates => "Выбор источника обновлений",
+                Page::Updates => "",
                 Page::Split => "Маршруты для отдельных приложений",
                 _ => "",
             };
@@ -141,9 +176,17 @@ impl Demo {
             #[cfg(target_os="android")]
             let title=match self.mobile_status(){1=>"Разрешение Android",2=>"Подключение…",3=>"VPN подключён",4=>"Отключение…",-1=>"Сбой подключения",_=>"VPN отключён"};
             label(ui, title, if compact { 32.0 } else { 28.0 }, p.text, true);
+            #[cfg(target_os = "android")]
+            let mobile_action = self.mobile_login.primary_action(self.mobile_status() > 0);
+            #[cfg(target_os = "android")]
+            let restoring = mobile_action == super::startup_action::Action::Wait;
+            #[cfg(not(target_os = "android"))]
+            let restoring = false;
             label(
                 ui,
-                if connected {
+                if restoring {
+                    "Восстанавливаем вход…".into()
+                } else if connected {
                     self.route_details()
                 } else if compact {
                     "Трафик идёт напрямую".into()
@@ -155,6 +198,7 @@ impl Demo {
                 false,
             );
             ui.add_space(8.0);
+            #[cfg(not(target_os="android"))]
             let action = if connected {
                 "Отключить"
             } else {
@@ -163,14 +207,17 @@ impl Demo {
             #[cfg(windows)]
             let action=if self.connection.running() {"Отключить"} else {action};
             #[cfg(target_os="android")]
-            let action=if self.mobile_status()>0 {"Отключить"} else if self.mobile_login.session.as_ref().and_then(|s| s.tunnel_login()).is_none() {"Войти в подписку"} else {action};
+            let (action, action_enabled) = mobile_action.button();
+            #[cfg(not(target_os="android"))]
+            let action_enabled = true;
             let width = if compact {
                 ui.available_width()
             } else {
                 ui.available_width().min(174.0)
             };
             let response = ui
-                .add(
+                .add_enabled(
+                    action_enabled,
                     Button::new(RichText::new(action).strong().color(p.on_accent))
                         .fill(p.accent)
                         .stroke(Stroke::NONE)
@@ -196,30 +243,47 @@ impl Demo {
     fn route_summary(&mut self, ui: &mut Ui, compact: bool) {
         let p = self.palette;
         framed(ui, p, true, if compact { 0.0 } else { 162.0 }, |ui| {
-            section(ui, p, "Маршрут");
-            if self.flag("connected") {
-                label(ui, self.route_details(), 18.0, p.text, true);
-            } else {
-                label(
-                    ui,
-                    "Маршрут появится после подключения",
-                    14.0,
-                    p.muted,
-                    false,
-                );
-            }
-            #[cfg(target_os="android")]
+            #[cfg(any(windows,target_os="android"))]
             let auto = !self.manual;
-            #[cfg(not(target_os="android"))]
+            #[cfg(not(any(windows,target_os="android")))]
             let auto = self.text("mode") == "auto";
             ui.horizontal(|ui| {
-                if ui.selectable_label(auto, "Авто").clicked() {
-                    #[cfg(target_os="android")]
-                    self.select_mobile_route("auto");
-                    #[cfg(not(target_os="android"))]
+                label(ui, "Маршрут", 13.0, p.muted, false);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    label(ui, if auto { "Автоматический" } else { "Вручную" }, 12.0, p.muted, true);
+                });
+            });
+            #[cfg(any(windows,target_os="android"))]
+            let preferred = match self.route_protocol.as_str() {
+                "garlic" => "Garlic",
+                "dev" => "Dev Connection",
+                _ => "TrustTunnel",
+            };
+            #[cfg(not(any(windows,target_os="android")))]
+            let preferred = "Garlic";
+            if self.flag("connected") {
+                label(ui, self.route_details(), 18.0, p.text, true);
+            } else if auto {
+                label(ui, "—", 18.0, p.text, true);
+                label(ui, "Маршрут появится после подключения", 13.0, p.muted, false);
+            } else {
+                label(ui, preferred, 18.0, p.text, true);
+            }
+            ui.add_space(6.0);
+            let mode_button = |ui: &mut Ui, title: &str, active: bool| {
+                let fill = if active { p.accent } else { p.page };
+                let text = if active { p.on_accent } else { p.text };
+                ui.add_sized(vec2(ui.available_width(), 40.0),
+                    Button::new(RichText::new(title).color(text)).fill(fill).stroke(Stroke::NONE).corner_radius(22))
+            };
+            ui.columns(2, |cols| {
+                if mode_button(&mut cols[0], "Авто", auto).clicked() {
+                    #[cfg(any(windows,target_os="android"))]
+                    self.select_route_country("auto");
+                    #[cfg(not(any(windows,target_os="android")))]
                     { self.manual = false; self.command("auto", "", &[]); }
                 }
-                if ui.selectable_label(!auto, "Вручную").clicked() {
+                if mode_button(&mut cols[1], "Вручную", !auto).clicked() {
                     self.navigate(Page::Routes);
                 }
             });
@@ -234,11 +298,11 @@ impl Demo {
 
     fn route_details(&self) -> String {
         #[cfg(windows)]
-        if let Some(host)=self.connection.host.as_ref(){return format!("TrustTunnel · {host}")}
+        if let Some(host)=self.connection.host.as_ref(){return format!("{} · {host}", self.connection.protocol)}
         #[cfg(target_os="android")]
         if self.mobile_status()==3 {
             if let Some((origin,_))=self.mobile_login.session.as_ref().and_then(|s|s.tunnel_login()){
-                return format!("TrustTunnel · {}", self.vpn_activity(|env,a| { let value=env.call_method(a,"connectedOrigin","()Ljava/lang/String;",&[])?.l()?; let text:String=env.get_string(&jni::objects::JString::from(value))?.into(); Ok(text) }).unwrap_or_else(|_| origin.to_owned()).trim_end_matches('/'));
+                return format!("{}", self.vpn_activity(|env,a| { let value=env.call_method(a,"connectedOrigin","()Ljava/lang/String;",&[])?.l()?; let text:String=env.get_string(&jni::objects::JString::from(value))?.into(); Ok(text) }).unwrap_or_else(|_| origin.to_owned()).trim_end_matches('/'));
             }
             return "TrustTunnel".into();
         }
@@ -255,18 +319,44 @@ impl Demo {
     }
 
     fn routes_page(&mut self, ui: &mut Ui) {
-        #[cfg(target_os="android")]
-        if self.android {
+        #[cfg(any(windows,target_os="android"))]
+        if self.verify.is_none() {
             let p = self.palette;
-            section(ui, p, "Страна");
-            for (id, name, hint) in [("auto","Автоматически","Сервер подписки"),("de","Германия","Вход напрямую"),("nl","Нидерланды","Вход напрямую")] {
-                if radio(ui, p, if id == "auto" { !self.manual } else { self.manual && self.route == id }, name, hint).clicked() {
-                    self.select_mobile_route(id);
+            if !self.flag("signedOut") && matches!(self.registry, registry::RegistryView::Idle) {
+                self.load_registry(ui.ctx(), registry::Operation::Read);
+            }
+            self.poll_registry();
+            if self.route_protocol != "dev" {
+                section(ui, p, "Страна");
+                for (id, name, hint) in [("auto","Автоматически","Сервер подписки"),("de","Германия","Вход напрямую"),("nl","Нидерланды","Вход напрямую"),("ru","Россия","Через T1/T2 с зарубежным выходом")] {
+                    let maintenance = match &self.registry {
+                        registry::RegistryView::Ready(sub) => sub.maintenance_nodes.as_deref().unwrap_or_default(),
+                        _ => &[],
+                    };
+                    let (hint, enabled) = route_hint(id, &self.route_protocol, hint, maintenance);
+                    let selected = if id == "auto" { !self.manual } else { self.manual && self.route == id };
+                    if ui.add_enabled_ui(enabled, |ui| radio(ui, p, selected, name, &hint)).inner.clicked() {
+                        self.select_route_country(id);
+                    }
+                    divider(ui, p);
                 }
-                divider(ui, p);
             }
             section(ui, p, "Протокол");
-            label(ui, "TrustTunnel", 16.0, p.text, true);
+            for (id, name, hint) in [
+                ("trust","TrustTunnel","HTTP/2"),
+                ("garlic","Garlic","GEX4 с поддержкой GEX3"),
+                ("dev","Dev Connection","Резерв HTTPS этого устройства · TCP"),
+            ] {
+                if radio(ui, p, self.route_protocol == id, name, hint).clicked() {
+                    if self.config.as_ref().is_some_and(|d| std::fs::create_dir_all(d).and_then(|_| std::fs::write(d.join("route-protocol"), id)).is_ok()) {
+                        self.route_protocol = id.into();
+                    } else { self.notice = Some("Не удалось сохранить протокол.".into()); }
+                }
+            }
+            #[cfg(windows)]
+            if self.route_protocol == "dev" {
+                self.windows_reserve_settings(ui);
+            }
             return;
         }
         let p = self.palette;
@@ -480,74 +570,41 @@ impl Demo {
         );
     }
 
+    #[cfg(windows)]
+    fn windows_reserve_settings(&mut self, ui: &mut Ui) {
+        if button(ui, self.palette, "Загрузить профиль HTTPS", ButtonKind::Secondary).clicked() {
+            if let Some(path) = tray::choose_reserve() {
+                self.notice = Some(match windows_connection::install_reserve(&path) {
+                    Ok(host) => format!("Резерв готов к подключению · {host}"),
+                    Err(error) => error.to_string(),
+                });
+            }
+        }
+    }
+
     fn external(&mut self, ui: &mut Ui) {
         let p = self.palette;
-        let work = self.text("profile") == "work";
-        pair(
-            ui,
-            p,
-            164.0,
-            self,
-            |app, ui| {
-                section(ui, p, "Подключения");
-                ui.spacing_mut().item_spacing.y = 5.0;
-                if work {
-                    label(ui, "Нет подключений в подписке", 14.0, p.muted, false);
-                    return;
-                }
-                for (idx, (key, name, glyph, ms)) in [
-                    ("xray", "Xray", "globe", 55),
-                    ("dev", "Dev Connection", "bolt", 67),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if idx != 0 {
-                        divider(ui, p);
-                    }
-                    detail_row(ui, p, Some(glyph), name, "Из подписки", |ui| {
-                        if app.tests.iter().any(|id| id == key) {
-                            label(ui, format!("Доступно · {ms} мс"), 13.0, p.muted, false);
-                        } else if button(ui, p, "Проверить", ButtonKind::Quiet).clicked() {
-                            app.tests.push(key.into());
-                        }
-                    });
-                }
-            },
-            |app, ui| {
-                section(ui, p, "Резервный маршрут");
-                ui.spacing_mut().item_spacing.y = 5.0;
-                detail_row(
-                    ui,
-                    p,
-                    Some("route"),
-                    "Разрешить в режиме «Авто»",
-                    "При недоступности Garlic",
-                    |ui| {
-                        if toggle(ui, p, app.flag("reserve"), "Разрешить в режиме «Авто»").clicked()
-                        {
-                            app.command("reserve", "", &[]);
-                        }
-                    },
-                );
-                divider(ui, p);
-                detail_row(
-                    ui,
-                    p,
-                    Some("devices"),
-                    "Выбрать вручную",
-                    "Доступные маршруты",
-                    |ui| {
-                        if glyph_button(ui, p, "chevron", "Выбрать маршрут вручную").clicked()
-                        {
-                            app.manual = true;
-                            app.route = "xray".into();
-                            app.navigate(Page::Routes);
-                        }
-                    },
-                );
-            },
-        );
+        #[cfg(target_os = "android")]
+        self.android_reserve_settings(ui);
+        #[cfg(not(target_os = "android"))]
+        pair(ui, p, 164.0, self, |app, ui| {
+            section(ui, p, "Подключения");
+            #[cfg(windows)]
+            if let Some(host) = app.connection.host.as_deref() {
+                detail_row(ui, p, Some("route"), &app.connection.protocol, host, |_| {});
+            } else {
+                label(ui, app.connection.status(), 16.0, p.text, true);
+            }
+            divider(ui, p);
+            label(ui, "Dev Connection", 16.0, p.text, true);
+            #[cfg(windows)]
+            app.windows_reserve_settings(ui);
+        }, |app, ui| {
+            section(ui, p, "Маршрут");
+            if link(ui, p, "route", "Выбрать вручную", "Страна и протокол").clicked() {
+                app.navigate(Page::Routes);
+            }
+        });
     }
 
     fn apps(&mut self, ui: &mut Ui) {
@@ -633,7 +690,7 @@ impl Demo {
         framed(ui, p, false, 0.0, |ui| {
             for (index, (key, name, desc)) in [
                 ("garlic", "Garlic GEX4", "Основное подключение"),
-                ("xray", "Xray", "External Connection"),
+                ("trust", "TrustTunnel", "HTTP/2"),
                 ("dev", "Dev Connection", "External Connection"),
             ]
             .into_iter()
@@ -643,13 +700,16 @@ impl Demo {
                     divider(ui, p);
                 }
                 detail_row(ui, p, Some("bolt"), name, desc, |ui| {
-                    let status = if self.flag("connected") && self.text("engine") == key {
-                        "Работает"
-                    } else if self.text("profile") == "work" && key != "garlic" {
-                        "Нет в подписке"
-                    } else {
-                        "Ожидает маршрута"
-                    };
+                    #[cfg(windows)]
+                    let active = self.connection.host.is_some() && matches!(
+                        (key, self.connection.protocol.as_str()),
+                        ("garlic", "Garlic") | ("trust", "TrustTunnel")
+                    );
+                    #[cfg(not(windows))]
+                    let active = self.flag("connected") && self.text("engine") == key;
+                    let status = if active { "Работает" } else if key == "dev" {
+                        "Не подключён"
+                    } else { "Ожидает маршрута" };
                     badge(ui, p, status);
                 });
             }
@@ -889,6 +949,8 @@ impl Demo {
     }
 
     fn settings(&mut self, ui: &mut Ui) {
+        #[cfg(any(windows, target_os = "android"))]
+        self.server_settings(ui);
         let p = self.palette;
         framed(ui, p, false, 0.0, |ui| {
             for (index, (page, detail)) in [
@@ -967,9 +1029,9 @@ impl Demo {
             for (page, icon, title, caption) in [
                 (Page::Subscription, "card", "Подписка", "Текущий профиль и доступ"),
                 (Page::Devices, "devices", "Мои устройства", "Устройства подписки"),
-                (Page::Settings, "settings", "Настройки", "Подключение и оформление"),
-                (Page::Updates, "download", "Обновления", "Проверить версию Garlic"),
-                (Page::Logs, "logs", "Журнал", "Диагностика и экспорт"),
+                (Page::Settings, "gear", "Настройки", "Подключение и оформление"),
+                (Page::Updates, "update", "Обновления", "Проверить версию Garlic"),
+                (Page::Logs, "file", "Журнал", "Диагностика и экспорт"),
             ] {
                 if link(ui, p, icon, title, caption).clicked() { self.navigate(page); }
                 divider(ui, p);
@@ -1041,7 +1103,33 @@ impl Demo {
     fn updates(&mut self, ui: &mut Ui) {
         #[cfg(target_os="android")]
         {
-            if button(ui,self.palette,"Проверить обновления",ButtonKind::Primary).clicked() {
+            let palette = self.palette;
+            let include = self.vpn_activity(|env, activity| {
+                env.call_method(activity, "includePrereleases", "()Z", &[])?.z()
+            }).unwrap_or(true);
+            for (enabled, title, detail) in [
+                (false, "Стабильные версии", "Только опубликованные релизы"),
+                (true, "Стабильные и пререлизы", "Для тестирования новых версий"),
+            ] {
+                divider(ui, palette);
+                if row_button(ui, palette, title, detail, |painter, rect| {
+                    draw_icon(painter, pos2(rect.left() + 19.0, rect.center().y),
+                        if enabled { "bolt" } else { "check" }, 16.0, palette.text);
+                    let center = pos2(rect.right() - 19.0, rect.center().y);
+                    painter.circle_stroke(center, 8.0, Stroke::new(1.35, palette.muted));
+                    if include == enabled { painter.circle_filled(center, 4.0, palette.text); }
+                }).clicked() {
+                    let result = self.vpn_activity(|env, activity| {
+                        env.call_method(activity, "setIncludePrereleases", "(Z)V",
+                            &[jni::objects::JValue::Bool(enabled.into())])?.v()
+                    });
+                    if result.is_err() { self.notice = Some("Не удалось сохранить канал обновлений.".into()); }
+                }
+            }
+            divider(ui, palette);
+            if ui.add_sized(vec2(ui.available_width(), 44.0), Button::new(
+                RichText::new("Проверить обновления").strong().color(palette.text))
+                .fill(palette.surface).stroke(Stroke::NONE).corner_radius(24)).clicked() {
                 if self.vpn_activity(|env,a| env.call_method(a,"openUpdates","()V",&[])?.v()).is_err() {
                     self.notice=Some("Не удалось открыть GitHub.".into());
                 }
@@ -1060,14 +1148,26 @@ impl Demo {
                 if i != 0 {
                     divider(ui, p);
                 }
-                if radio(ui, p, self.text("channel") == id, title, detail).clicked() {
-                    self.command("channel", id, &[]);
+                #[cfg(windows)]
+                let enabled = !self.updater.busy();
+                #[cfg(not(windows))]
+                let enabled = true;
+                if ui.add_enabled_ui(enabled, |ui| radio(ui, p, self.text("channel") == id, title, detail)).inner.clicked() {
+                    if self.command("channel", id, &[]) {
+                        #[cfg(windows)]
+                        if let Some(dir) = &self.config {
+                            if std::fs::create_dir_all(dir).and_then(|_| std::fs::write(dir.join("update-channel"), id)).is_err() {
+                                self.notice = Some("Не удалось сохранить канал обновлений.".into());
+                            }
+                        }
+                    }
                 }
             }
             divider(ui, p);
-            if button(ui, p, "Проверить обновления", ButtonKind::Secondary).clicked()
+            #[cfg(windows)]
             {
-                self.notice = Some("Проверка обновлений доступна в рабочей версии Garlic.".into());
+                let previews = self.text("channel") == "preview";
+                self.updater.show(ui, p, previews, self.export.as_deref());
             }
         });
     }

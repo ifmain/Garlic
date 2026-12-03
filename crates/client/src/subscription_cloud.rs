@@ -24,6 +24,8 @@ struct Saved {
     endpoint: String,
     session_digest: String,
     grant: Grant,
+    #[serde(default)]
+    node_status: Option<Grant>,
     issued_at: u64,
 }
 
@@ -31,7 +33,7 @@ fn session_digest(token: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest(&SHA256, token.as_bytes()).as_ref())
 }
 
-fn fetch(settings: &Settings, client: &Client, grant: &Grant) -> Result<Value, StateError> {
+fn fetch(settings: &Settings, client: &Client, grant: &Grant, status: bool) -> Result<Value, StateError> {
     let url = url::Url::parse(&grant.url)?;
     if grant.expires_at <= settings::time()
         || url.scheme() != "https"
@@ -63,8 +65,10 @@ fn fetch(settings: &Settings, client: &Client, grant: &Grant) -> Result<Value, S
         return Err("snapshot too large".into());
     }
     let reader = std::env::current_exe()?.with_file_name("garlic-snapshot-reader.exe");
-    let mut child = Command::new(reader)
-        .args([grant.scope.as_str(), grant.publisher.as_str()])
+    let mut command = Command::new(reader);
+    command.args([grant.scope.as_str(), grant.publisher.as_str()]);
+    if status { command.arg("node-status"); }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -98,11 +102,21 @@ pub(crate) fn read(
     if saved.endpoint != endpoint || saved.session_digest != session_digest(token) {
         return None;
     }
-    let mut view = fetch(settings, client, &saved.grant).ok()?;
+    let mut view = fetch(settings, client, &saved.grant, false).ok()?;
     if view["issued_at"].as_u64()? < saved.issued_at {
         return None;
     }
+    if let Some(status_grant) = &saved.node_status {
+        if status_grant.publisher != saved.grant.publisher || status_grant.scope == saved.grant.scope {
+            return None;
+        }
+        let status = fetch(settings, client, status_grant, true).ok()?;
+        if status["issued_at"].as_u64()? >= view["issued_at"].as_u64()? {
+            view["maintenance_nodes"] = status["maintenance_nodes"].clone();
+        }
+    }
     view["source"] = Value::from("object_storage");
+    crate::maintenance::remember(settings, endpoint, &view).ok()?;
     Some(view)
 }
 
@@ -124,7 +138,7 @@ pub(crate) fn remember(
     live: &Value,
 ) -> Result<(), StateError> {
     let grant: Grant = serde_json::from_value(live["snapshot_download"].clone())?;
-    let view = fetch(settings, client, &grant)?;
+    let view = fetch(settings, client, &grant, false)?;
     if view["id"] != live["id"]
         || view["device_limit"] != live["device_limit"]
         || view["display_name"] != live["display_name"]
@@ -132,7 +146,9 @@ pub(crate) fn remember(
     {
         return Err("snapshot is behind coordinator".into());
     }
+    let node_status = serde_json::from_value(live["snapshot_download"]["node_status"].clone())?;
     let saved = Saved {
+        node_status,
         endpoint: endpoint.into(),
         session_digest: session_digest(token),
         grant,

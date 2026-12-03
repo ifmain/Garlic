@@ -27,9 +27,10 @@ pub(crate) fn generate(settings: &Settings) -> Result<Value, StateError> {
     body[..32].copy_from_slice(key.public_key().as_ref());
     rng.fill(&mut body[32..64])
         .map_err(|_| "secure random source unavailable")?;
-    let expires = i64::try_from(settings::time())? + LIFETIME_SECS;
+    let expires = i64::try_from(settings::time())? + LIFETIME_SECS - 30;
     body[64..].copy_from_slice(&expires.to_be_bytes());
     let signature = key.sign(&signing_message(&body));
     let bytes = [body.as_slice(), signature.as_ref()].concat();
-    Ok(json!({"code":format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)), "expires_at":expires}))
+    let id: String = key.public_key().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(json!({"id":id,"code":format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)), "expires_at":expires}))
 }

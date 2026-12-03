@@ -3,11 +3,13 @@ use crate::{api::Api, device::Devices, settings::Settings};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::sleep;
 
-pub(crate) fn desktop(proxy_only: bool) -> Result<Value, StateError> {
+pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -> Result<Value, StateError> {
     let settings = Settings::locate()?;
     let mut cfg = settings.load_effective()?;
-    let reserve = Arc::new(DesktopReserve::load(&settings, proxy_only));
-    let (api, bypass) = Api::for_windows_vpn(&mut cfg, reserve.enabled(), &settings)?;
+    let reserve = (legacy_slots && !entry_relay)
+        .then(|| Arc::new(DesktopReserve::load(&settings, proxy_only)))
+        .filter(|reserve| reserve.enabled());
+    let (api, bypass) = Api::windows_routes(&mut cfg, reserve.is_some(), &settings, entry_relay)?;
     let sessions = settings.sessions()?;
     let devices = Arc::new(Devices::new(api.clone(), &settings)?);
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -76,17 +78,32 @@ pub(crate) fn desktop(proxy_only: bool) -> Result<Value, StateError> {
     }
     let (routes, host, startup_route, egress) = if let Some((primary, no_unchecked_alternates)) = chosen {
         let host = primary.host.clone();
-        if no_unchecked_alternates && !ordinary_blocked && reserve.enabled() {
+        if let Some(reserve) = reserve.filter(|_| no_unchecked_alternates && !ordinary_blocked) {
             (Routes::with_reserve(Some(primary), reserve.clone()), host, "trusttunnel", reserve.egress())
         } else {
             (Routes::ordinary_only(primary), host, "trusttunnel", None)
         }
-    } else if reserve.enabled() && !ordinary_blocked {
+    } else if let Some(reserve) = reserve.filter(|_| !ordinary_blocked) {
         let host = rt.block_on(reserve.startup_host())?;
         (Routes::with_reserve(None, reserve.clone()), host, "personal-https-reserve", reserve.egress())
     } else {
         return Err("no authenticated TrustTunnel route is available".into());
     };
+    serve_desktop(rt, routes, host, startup_route, proxy_only, bypass, egress, Some(devices))
+}
+
+pub(crate) fn dev(proxy_only: bool) -> Result<Value, StateError> {
+    let reserve = Arc::new(DesktopReserve::from_profile(&Settings::locate()?, proxy_only)?);
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let host = rt.block_on(reserve.startup_host())?;
+    let egress = reserve.egress();
+    serve_desktop(rt, Routes::with_reserve(None, reserve), host, "personal-https-reserve",
+        proxy_only, Default::default(), egress, None)
+}
+
+fn serve_desktop(rt: tokio::runtime::Runtime, routes: Routes, host: String, startup_route: &str,
+    proxy_only: bool, bypass: std::collections::BTreeSet<std::net::Ipv4Addr>,
+    egress: Option<crate::tunnel::ReserveEgress>, devices: Option<Arc<Devices>>) -> Result<Value, StateError> {
     let stop = Arc::new(AtomicBool::new(false));
     let input_stop = stop.clone();
     std::thread::spawn(move || {
@@ -110,7 +127,9 @@ pub(crate) fn desktop(proxy_only: bool) -> Result<Value, StateError> {
                 announced=true;
             }
             tokio::select! {
-                _=renewal.tick()=>{let devices=devices.clone(); tokio::task::spawn_blocking(move || devices.maintain()).await?;}
+                _=renewal.tick(), if devices.is_some()=>{
+                    if let Some(devices)=devices.clone() { tokio::task::spawn_blocking(move || devices.maintain()).await?; }
+                }
                 _=sleep(Duration::from_millis(100))=>{}
             }
         }

@@ -113,6 +113,70 @@ pub fn run_vpn(
     result
 }
 
+#[cfg(windows)]
+pub fn managed_garlic(
+    settings: crate::settings::Settings, mut cfg: crate::settings::Config, system: bool, country: &str,
+) -> Result<serde_json::Value, StateError> {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+    use std::io::BufRead;
+    let sessions = settings.sessions()?;
+    let (ingress, candidates): (bool, &[&str]) = match country {
+        "ru" => (true, &["https://t1.cs2u.ru:8443", "https://t2.cs2u.ru:8443", "https://194.87.111.169:8443", "https://w3.cs2u.ru:8443"]),
+        "de" => (false, &["https://s1.cs2u.ru:8443", "https://s2.cs2u.ru:8443"]),
+        "nl" => (false, &["https://212.34.147.227:8443", "https://s3.cs2u.ru:8443"]),
+        "auto" => (false, &[]),
+        _ => return Err("unsupported route country".into()),
+    };
+    if country != "auto" {
+        cfg.mode = if ingress { "ru" } else { "direct" }.into();
+        cfg.storage_urls.clear();
+        cfg.control_urls.clear();
+        let urls = if ingress { &mut cfg.control_urls } else { &mut cfg.storage_urls };
+        urls.extend(candidates.iter().filter(|url| sessions.entries.contains_key(**url)).map(|url| url.to_string()));
+    }
+    let urls = cfg.storage_urls.iter().filter(|_| cfg.mode != "ru").chain(cfg.control_urls.iter().filter(|_| cfg.mode != "direct"));
+    let session = urls.into_iter().find_map(|url| sessions.entries.get(url).filter(|s| s.expires_at > crate::settings::time()))
+        .ok_or("no current Garlic session on this route")?.clone();
+    // An automatic profile may contain several unrelated subscriptions.
+    // Restrict both lists to origins that already hold this exact credential.
+    let same_account = |url: &String| sessions.entries.get(url).is_some_and(|s| s.token == session.token && s.expires_at > crate::settings::time());
+    cfg.control_urls.retain(same_account);
+    cfg.storage_urls.retain(same_account);
+    let (api, bypass) = crate::api::Api::for_windows_vpn(&mut cfg, false, &settings)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let input_stop = stop.clone();
+    thread::spawn(move || {
+        let _ = std::io::stdin().lock().read_line(&mut String::new());
+        input_stop.store(true, Ordering::Release);
+    });
+    let signal = stop.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let worker = thread::spawn(move || crate::proxy::serve_inner(
+        &settings, &cfg, api, "127.0.0.1:0".parse()?, signal, Some(tx), None, Some(session)));
+    let result = (|| -> Result<(), StateError> {
+        let proxy = rx.recv_timeout(std::time::Duration::from_secs(10))?;
+        let ready = Arc::new(AtomicBool::new(!system));
+        let adapter = if system { Some(windows(proxy, bypass, ready.clone())?) } else { None };
+        let mut announced = false;
+        while !stop.load(Ordering::Acquire) && !worker.is_finished() && adapter.as_ref().is_none_or(Tunnel::active) {
+            if !announced && ready.load(Ordering::Acquire) {
+                println!("{}", serde_json::json!({"state":"ready","host":match country {
+                    "ru"=>"T1/T2", "de"=>"Германия", "nl"=>"Нидерланды", _=>"Автоматически"
+                }, "proxy":proxy.to_string(),"protocol":"Garlic"}));
+                announced = true;
+            }
+            thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if let Some(adapter) = adapter { adapter.shutdown()?; }
+        if !stop.load(Ordering::Acquire) { return Err("Garlic tunnel ended unexpectedly".into()); }
+        Ok(())
+    })();
+    stop.store(true,Ordering::Release);
+    worker.join().map_err(|_| "Garlic proxy thread terminated")??;
+    result?;
+    Ok(serde_json::json!({"state":"stopped"}))
+}
+
 #[cfg(target_os = "android")]
 pub fn android(fd: i32, proxy: SocketAddr) -> Result<Tunnel, StateError> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

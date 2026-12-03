@@ -12,6 +12,20 @@ public class GarlicActivity extends NativeActivity {
     private static final int REQUEST_VPN = 551, REQUEST_RESERVE = 552;
     private static final int MAX_RESERVE_BYTES = 24 * 1024;
     private int reservePick, reserveResult;
+    private final java.util.concurrent.atomic.AtomicInteger backRequests = new java.util.concurrent.atomic.AtomicInteger();
+
+    @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (event.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() == android.view.KeyEvent.ACTION_UP && !event.isCanceled()) onBackPressed();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override public void onBackPressed() { backRequests.incrementAndGet(); }
+    public int takeBackRequests() { return backRequests.getAndSet(0); }
+    public void backgroundClient() { runOnUiThread(() -> moveTaskToBack(true)); }
+
     private byte[] reserveBytes;
     private static volatile String[] pending;
     static synchronized String[] takeRequest() {
@@ -21,11 +35,11 @@ public class GarlicActivity extends NativeActivity {
     }
     private static volatile String actualOrigin = "";
     public String connectedOrigin() { return actualOrigin; }
-    public void connectTunnel(String origin, String key) {
+    public void connectTunnel(String origin, String key, String mode) {
         runOnUiThread(() -> {
             if (GarlicVpn.phase != 0 && GarlicVpn.phase != -1) return;
-            actualOrigin = origin;
-            pending = new String[]{origin, key};
+            actualOrigin = mode.equals("dev") ? "Dev Connection · резерв HTTPS" : (mode.startsWith("trust") ? "TrustTunnel" : "Garlic") + " · " + (mode.endsWith("-ru") ? "T1/T2" : origin);
+            pending = new String[]{origin, key, mode};
             GarlicVpn.phase = 1;
             try {
                 Intent consent = VpnService.prepare(this);
@@ -36,7 +50,13 @@ public class GarlicActivity extends NativeActivity {
     private void fail() { takeRequest(); GarlicVpn.phase = -1; }
     private void launch() {
         try {startForegroundService(new Intent(this, GarlicVpn.class));}
-        catch (RuntimeException e) {fail();}
+        catch (RuntimeException e) {fail(); return;}
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                !getPreferences(MODE_PRIVATE).getBoolean("askedTunnelNotifications", false)) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("askedTunnelNotifications", true).apply();
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 553);
+        }
     }
     public void pickReserveApproval(int token) {
         runOnUiThread(() -> {
@@ -106,6 +126,7 @@ public class GarlicActivity extends NativeActivity {
         super.onActivityResult(request, result, data);
         if (request == 8217) {
             if (getPackageManager().canRequestPackageInstalls()) GarlicUpdate.install(this);
+            else android.widget.Toast.makeText(this, "Android не разрешил установку обновления.", android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         if (request == REQUEST_VPN && GarlicVpn.phase == 1) {
@@ -148,20 +169,37 @@ public class GarlicActivity extends NativeActivity {
         getWindow().getDecorView().getViewTreeObserver().addOnGlobalLayoutListener(this::updateBars);
     }
     public long overlappedBars() {return barOverlap;}
+    private boolean darkBars;
+    public void setDarkThemeBars(boolean dark) {
+        runOnUiThread(() -> { darkBars = dark; applyBarTheme(); });
+    }
+    private void applyBarTheme() {
+        int flags = darkBars ? 0 : android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR |
+            android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        getWindow().getDecorView().setSystemUiVisibility(flags);
+        getWindow().setStatusBarColor(darkBars ? 0xff171717 : 0xffffffff);
+        getWindow().setNavigationBarColor(darkBars ? 0xff1c1c1c : 0xfff7f7f7);
+    }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         if (focused) {
             getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN |
                 android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
             if (android.os.Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(true);
-            getWindow().getDecorView().setSystemUiVisibility(0);
+            applyBarTheme();
             if (android.os.Build.VERSION.SDK_INT>=30 && getWindow().getInsetsController()!=null)
                 getWindow().getInsetsController().show(android.view.WindowInsets.Type.systemBars());
             getWindow().getDecorView().post(this::updateBars);
         }
     }
+    public boolean includePrereleases() {
+        return getSharedPreferences("updates", MODE_PRIVATE).getBoolean("includePrereleases", true);
+    }
+    public void setIncludePrereleases(boolean enabled) {
+        getSharedPreferences("updates", MODE_PRIVATE).edit().putBoolean("includePrereleases", enabled).apply();
+    }
     public void openUpdates() {
-        runOnUiThread(() -> GarlicUpdate.start(this));
+        runOnUiThread(() -> GarlicUpdate.start(this, includePrereleases()));
     }
     public int tunnelStatus() {return GarlicVpn.status();}
     public void disconnectTunnel() {

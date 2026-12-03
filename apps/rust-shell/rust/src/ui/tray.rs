@@ -1,6 +1,9 @@
 use super::*;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SetForegroundWindow, SW_RESTORE};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent, menu,
 };
@@ -8,12 +11,11 @@ use windows_sys::Win32::UI::Controls::Dialogs::*;
 
 pub(super) struct Tray {
     _icon: TrayIcon,
-    open: menu::MenuId,
-    quit: menu::MenuId,
+    quit_requested: Arc<AtomicBool>,
 }
 
 impl Tray {
-    pub(super) fn new(image: ColorImage) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(super) fn new(image: ColorImage, cc: &eframe::CreationContext<'_>) -> Result<Self, Box<dyn std::error::Error>> {
         let rgba = image.as_raw().to_vec();
         let icon = Icon::from_rgba(rgba, image.width() as u32, image.height() as u32)?;
         let open = menu::MenuItem::new("Открыть Garlic", true, None);
@@ -26,36 +28,48 @@ impl Tray {
             .with_menu(Box::new(items))
             .with_menu_on_left_click(false)
             .build()?;
-        Ok(Self {
-            _icon: tray,
-            open: open.id().clone(),
-            quit: quit.id().clone(),
-        })
+        let RawWindowHandle::Win32(handle) = cc.window_handle()?.as_raw() else {
+            return Err("Missing Windows handle".into());
+        };
+        let hwnd = handle.hwnd.get();
+        let ctx = cc.egui_ctx.clone();
+        let wake = move || {
+            // Hidden windows receive no paint callbacks. Restore from the native event.
+            unsafe {
+                ShowWindow(hwnd as _, SW_RESTORE);
+                SetForegroundWindow(hwnd as _);
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.request_repaint();
+        };
+        let click = wake.clone();
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if matches!(event, TrayIconEvent::Click {
+                button: MouseButton::Left, button_state: MouseButtonState::Up, ..
+            }) { click(); }
+        }));
+        let quit_requested = Arc::new(AtomicBool::new(false));
+        let quit_flag = quit_requested.clone();
+        let quit_id = quit.id().clone();
+        let open_id = open.id().clone();
+        menu::MenuEvent::set_event_handler(Some(move |event: menu::MenuEvent| {
+            if event.id == quit_id {
+                quit_flag.store(true, Ordering::Release);
+                wake();
+            } else if event.id == open_id {
+                wake();
+            }
+        }));
+        Ok(Self { _icon: tray, quit_requested })
     }
 }
 
 impl Demo {
     pub(super) fn tray_events(&mut self, ctx: &Context) {
         let Some(tray) = &self.tray else { return };
-        for event in menu::MenuEvent::receiver().try_iter() {
-            if event.id == tray.quit {
-                self.leaving = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            } else if event.id == tray.open {
-                restore(ctx);
-            }
-        }
-        for event in TrayIconEvent::receiver().try_iter() {
-            if matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                }
-            ) {
-                restore(ctx);
-            }
+        if tray.quit_requested.swap(false, Ordering::Acquire) {
+            self.leaving = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         if !self.leaving
             && self.flag("tray")
@@ -64,15 +78,7 @@ impl Demo {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
-        // The window must also handle tray events while hidden and drawing no frames.
-        ctx.request_repaint_after(std::time::Duration::from_millis(120));
     }
-}
-
-fn restore(ctx: &Context) {
-    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-    ctx.send_viewport_cmd(ViewportCommand::Focus);
 }
 
 pub(super) fn choose_exe() -> Option<String> {
@@ -84,6 +90,10 @@ pub(super) fn choose_exe() -> Option<String> {
         "",
     )
     .map(|file| file.to_string_lossy().into_owned())
+}
+
+pub(super) fn choose_reserve() -> Option<PathBuf> {
+    file_dialog(false, Path::new(""), "", "Профиль резерва (*.json)\0*.json\0\0", "json")
 }
 
 pub(super) fn save_log(directory: &Path) -> Option<PathBuf> {

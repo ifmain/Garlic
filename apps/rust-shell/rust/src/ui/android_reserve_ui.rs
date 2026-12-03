@@ -18,7 +18,7 @@ impl ReserveUi {
 }
 
 impl Demo {
-    fn android_reserve_files(&self) -> jni::errors::Result<PathBuf> {
+    pub(super) fn android_reserve_files(&self) -> jni::errors::Result<PathBuf> {
         self.vpn_activity(|env, activity| {
             let dir = env.call_method(activity, "getFilesDir", "()Ljava/io/File;", &[])?.l()?;
             let path = JString::from(env.call_method(&dir, "getAbsolutePath", "()Ljava/lang/String;", &[])?.l()?);
@@ -71,7 +71,7 @@ impl Demo {
         ui.add_space(8.0);
         framed(ui, p, false, 0.0, |ui| {
             section(ui, p, "Резерв HTTPS");
-            label(ui, "Используется только при недоступности основного подключения.", 13.0, p.muted, false);
+            label(ui, "Выберите Dev Connection, чтобы использовать резерв вручную. TrustTunnel может перейти на него при обрыве связи.", 13.0, p.muted, false);
             let can_pick = primary.is_some() && files.is_some() && self.reserve_ui.requested.is_none() && self.reserve_ui.preview.is_none();
             if ui.add_enabled_ui(can_pick, |ui| button(ui, p, "Выбрать подписанный файл", ButtonKind::Secondary)).inner.clicked() {
                 if let Some(origin) = &primary {

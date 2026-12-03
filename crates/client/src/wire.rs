@@ -288,6 +288,8 @@ impl Exchange {
         let sock = if tls {
             let mut roots =
                 RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            #[cfg(target_os = "android")]
+            for cert in CertificateDer::pem_slice_iter(&api.android_roots) { roots.add(cert?)?; }
             if let Some(ca) = api.exchange_ca(endpoint)? {
                 roots.add(CertificateDer::from(ca))?;
             }
