@@ -136,9 +136,8 @@ impl Demo {
             self.route_summary(&mut cols[1], false);
             cols[1].add_space(6.0);
             framed(&mut cols[1], p, false, 0.0, |ui| self.scope_selector(ui));
-        });
-        ui.add_space(8.0);
-        ui.columns(2, |cols| {
+            cols[0].add_space(6.0);
+            cols[1].add_space(6.0);
             framed(&mut cols[0], p, false, 0.0, |ui| {
                 if link(ui, p, "card", "Подписка", self.profile()).clicked() {
                     self.navigate(Page::Subscription);

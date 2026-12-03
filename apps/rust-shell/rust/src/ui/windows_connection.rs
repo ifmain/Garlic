@@ -12,6 +12,7 @@ pub(super) struct Connection {
     pub(super) host: Option<String>,
     pub(super) protocol: String,
     stopping: bool,
+    pub(super) proxy_only: bool,
 }
 
 impl Connection {
@@ -83,6 +84,7 @@ impl Connection {
             }
         });
         self.updates = Some(recv);
+        self.proxy_only = proxy_only;
         self.child = Some(child);
         Ok(())
     }

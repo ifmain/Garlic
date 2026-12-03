@@ -357,8 +357,10 @@ pub fn run(
                 }
             }
             #[cfg(windows)]
-            if std::env::args_os().any(|arg|arg=="--connect-system"){
-                if let Err(e)=demo.connection.toggle(false, &demo.route_protocol, if demo.manual { &demo.route } else { "auto" }){demo.notice=Some(e.to_string());}
+            if std::env::args_os().any(|arg|arg=="--connect-system" || arg=="--connect-proxy"){
+                let proxy=std::env::args_os().any(|arg|arg=="--connect-proxy");
+                if proxy {demo.command("scope","proxy",&[]); }
+                if let Err(e)=demo.connection.toggle(proxy, &demo.route_protocol, if demo.manual { &demo.route } else { "auto" }){demo.notice=Some(e.to_string());}
             }
             Ok(Box::new(demo))
         }),
@@ -856,6 +858,27 @@ impl eframe::App for Demo {
                     });
             });
         self.dialog(ctx);
+        #[cfg(windows)]
+        if self.verify.is_none() && !self.leaving {
+            let previews = self.text("channel") == "preview";
+            self.updater.tick(ctx, previews, self.config.as_deref());
+            if let Some(path) = self.updater.prompt(ctx, p, self.connection.running()) {
+                let resume = self.connection.running().then_some(self.connection.proxy_only);
+                if self.connection.running() { let _ = self.connection.toggle(false, "", ""); }
+                self.updater.restart = Some((path, resume));
+                ctx.request_repaint();
+            }
+            if !self.connection.running() {
+                if let Some((path, resume)) = self.updater.restart.take() {
+                    let mut run = std::process::Command::new(&path);
+                    if let Some(proxy) = resume { run.arg(if proxy {"--connect-proxy"} else {"--connect-system"}); }
+                    match run.spawn() {
+                        Ok(_) => { self.leaving = true; ctx.send_viewport_cmd(ViewportCommand::Close); }
+                        Err(e) => { self.notice = Some(format!("Не удалось открыть новую версию: {e}")); }
+                    }
+                }
+            }
+        }
     }
 }
 

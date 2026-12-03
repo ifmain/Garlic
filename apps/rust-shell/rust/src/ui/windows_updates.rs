@@ -31,16 +31,19 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    body: Option<String>,
     assets: Vec<Asset>,
 }
 #[derive(Clone)]
 struct Candidate {
     tag: String,
     asset: Asset,
+    important: bool,
 }
 
 fn select(releases: Vec<Release>, previews: bool) -> Option<Candidate> {
-    releases
+    let candidates = releases
         .into_iter()
         .filter(|r| !r.draft && (previews || !r.prerelease))
         .filter_map(|r| {
@@ -51,7 +54,8 @@ fn select(releases: Vec<Release>, previews: bool) -> Option<Candidate> {
             {
                 return None;
             }
-            let name = format!("Garlic-{version}-alpha-Windows-x64.zip");
+            let name = "Garlic-Alpha-Windows-x64.exe";
+            if !r.assets.iter().any(|a| a.name == "Garlic-Alpha-Windows-x64.exe.sig" && a.size <= 8192) { return None; }
             let asset = r.assets.into_iter().find(|a| {
                 a.name == name
                     && (1..=MAX_ARCHIVE).contains(&a.size)
@@ -65,11 +69,15 @@ fn select(releases: Vec<Release>, previews: bool) -> Option<Candidate> {
                 Candidate {
                     tag: r.tag_name,
                     asset,
+                    important: r.body.as_deref().unwrap_or("").lines().any(|l| l.trim() == "<!-- garlic:update-required -->"),
                 },
             ))
         })
-        .max_by_key(|(parts, _)| *parts)
-        .map(|(_, candidate)| candidate)
+        .collect::<Vec<_>>();
+    let important = candidates.iter().any(|(_, c)| c.important);
+    let (_, mut latest) = candidates.into_iter().max_by_key(|(v, _)| *v)?;
+    latest.important = important;
+    Some(latest)
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -87,6 +95,7 @@ enum View {
     Current,
     Offer(Candidate),
     Saved(PathBuf),
+    Installed(PathBuf, String, bool),
     Error(String),
 }
 impl Default for View {
@@ -99,6 +108,9 @@ pub(super) struct Updater {
     view: View,
     pending: Option<mpsc::Receiver<Result<View>>>,
     channel: Option<bool>,
+    last: Option<std::time::Instant>,
+    later: bool,
+    pub(super) restart: Option<(PathBuf, Option<bool>)>,
 }
 fn check(previews: bool) -> Result<View> {
     let resp = http()?
@@ -122,11 +134,43 @@ fn download(c: Candidate, folder: PathBuf) -> Result<View> {
         c.tag, c.asset.name
     );
     let response = http()?
-        .get(url)
+        .get(&url)
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(|e| e.to_string())?;
-    save_download(c, &folder, response)
+    let version = c.tag.trim_start_matches("alpha-").to_owned();
+    let important = c.important;
+    let sig_url = format!("{url}.sig");
+    let View::Saved(path) = save_download(c, &folder, response)? else { unreachable!() };
+    let mut sig = Vec::new();
+    http()?.get(sig_url).send().and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?
+        .take(8193).read_to_end(&mut sig).map_err(|e| e.to_string())?;
+    if sig.is_empty() || sig.len() > 8192 { return Err("Не удалось проверить установщик.".into()); }
+    use std::os::windows::{process::CommandExt, fs::OpenOptionsExt};
+    // Keep the verified file immutable until the installer has exited.
+    let _locked = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    let mut signature = tempfile::NamedTempFile::new_in(&folder).map_err(|e| e.to_string())?;
+    signature.write_all(&sig).map_err(|e| e.to_string())?;
+    let script = r#"$ErrorActionPreference='Stop'
+$r=[Security.Cryptography.RSA]::Create()
+$r.FromXmlString($env:GARLIC_UPDATE_PUBLIC)
+$b=[IO.File]::ReadAllBytes($env:GARLIC_UPDATE_EXE)
+$s=[IO.File]::ReadAllBytes($env:GARLIC_UPDATE_SIG)
+if (!$r.VerifyData($b,$s,[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)) {exit 2}
+if ([Diagnostics.FileVersionInfo]::GetVersionInfo($env:GARLIC_UPDATE_EXE).ProductVersion -cne $env:GARLIC_UPDATE_VERSION) {exit 3}
+$p=Start-Process -FilePath $env:GARLIC_UPDATE_EXE -ArgumentList '--install-only' -Verb RunAs -Wait -PassThru
+exit $p.ExitCode"#;
+    let system = std::env::var_os("SystemRoot").ok_or("Недоступен системный каталог Windows")?;
+    let result = std::process::Command::new(PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+        .args(["-NoProfile","-NonInteractive","-Command",script])
+        .env("GARLIC_UPDATE_PUBLIC", include_str!("../../../../windows/release-public.xml"))
+        .env("GARLIC_UPDATE_EXE",&path).env("GARLIC_UPDATE_SIG",signature.path()).env("GARLIC_UPDATE_VERSION",&version)
+        .creation_flags(0x08000000).status().map_err(|e| e.to_string())?;
+    if !result.success() { return Err("Установка не завершена. Проверьте разрешение Windows и повторите попытку.".into()); }
+    let exe = PathBuf::from(std::env::var_os("ProgramFiles").ok_or("Недоступен каталог программ")?).join("Garlic Alpha").join(&version).join("Garlic.exe");
+    if !exe.is_file() { return Err("Windows не подтвердила установку новой версии.".into()); }
+    Ok(View::Installed(exe, version, important))
 }
 
 fn save_download(c: Candidate, folder: &Path, response: impl Read) -> Result<View> {
@@ -186,75 +230,59 @@ impl Updater {
             ctx.request_repaint();
         });
     }
-    pub(super) fn show(&mut self, ui: &mut Ui, p: Palette, previews: bool, folder: Option<&Path>) {
-        if self.channel != Some(previews) {
-            self.channel = Some(previews);
-            if self.pending.is_none() {
-                self.view = View::Idle;
-            }
+    pub(super) fn tick(&mut self, ctx: &Context, previews: bool, dir: Option<&Path>) {
+        if self.channel != Some(previews) && self.pending.is_none() {
+            self.channel = Some(previews); self.last = None; self.view = View::Idle; self.later = false;
         }
         if let Some(recv) = &self.pending {
             match recv.try_recv() {
-                Ok(result) => {
-                    self.view = result.unwrap_or_else(View::Error);
-                    self.pending = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.view = View::Error("Проверка прервана".into());
-                    self.pending = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ui.spinner();
-                    return;
-                }
+                Ok(result) => { self.view = result.unwrap_or_else(View::Error); self.pending = None; }
+                Err(mpsc::TryRecvError::Disconnected) => { self.view = View::Error("Проверка прервана".into()); self.pending = None; }
+                Err(mpsc::TryRecvError::Empty) => return,
             }
         }
-        match &self.view {
-            View::Offer(c) => {
-                if button(
-                    ui,
-                    p,
-                    &format!("Скачать {}", c.asset.name),
-                    ButtonKind::Primary,
-                )
-                .clicked()
-                {
-                    let c = c.clone();
-                    if let Some(dir) = folder {
-                        let dir = dir.to_owned();
-                        self.start(ui.ctx(), move || download(c, dir));
-                    } else {
-                        self.view = View::Error("Не удалось определить папку загрузок".into());
-                    }
-                }
-            }
-            View::Current => {
-                label(
-                    ui,
-                    "Для этого канала новых сборок Windows нет.",
-                    14.0,
-                    p.muted,
-                    false,
-                );
-            }
-            View::Saved(path) => {
-                label(
-                    ui,
-                    format!("Сохранено в {}", path.display()),
-                    14.0,
-                    p.text,
-                    false,
-                );
-            }
-            View::Error(msg) => {
-                label(ui, msg, 14.0, p.text, false);
-            }
-            View::Idle => {}
+        if let View::Offer(c) = &self.view {
+            let Some(dir) = dir else { self.view=View::Error("Недоступна папка обновлений.".into()); return; };
+            let folder = dir.join("updates").join(&c.tag);
+            let candidate = c.clone();
+            self.start(ctx, move || download(candidate, folder));
+            return;
         }
-        if button(ui, p, "Проверить обновления", ButtonKind::Secondary).clicked()
-        {
-            self.start(ui.ctx(), move || check(previews));
+        let interval = Duration::from_secs(3600);
+        if !matches!(self.view, View::Installed(..)) && self.last.is_none_or(|t| t.elapsed() >= interval) {
+            self.last = Some(std::time::Instant::now()); self.start(ctx, move || check(previews));
         }
+        ctx.request_repaint_after(interval.saturating_sub(self.last.map_or(Duration::ZERO, |t| t.elapsed())).max(Duration::from_secs(1)));
+    }
+    pub(super) fn show(&mut self, ui: &mut Ui, p: Palette, _previews: bool, _folder: Option<&Path>) {
+        let detail = match &self.view {
+            View::Offer(_) => "Устанавливаем обновление…",
+            View::Installed(_,version,_) => {
+                label(ui, format!("Garlic {version} установлен"), 17.0, p.text, true);
+                if button(ui,p,"Перейти к перезапуску",ButtonKind::Primary).clicked() { self.later=false; }
+                return;
+            }
+            View::Error(msg) => msg,
+            _ if self.busy() => "Проверяем обновления…",
+            _ => "Установлена актуальная версия",
+        };
+        label(ui, detail,14.0,p.muted,false);
+        if !self.busy() && button(ui,p,"Проверить обновления",ButtonKind::Secondary).clicked() { self.last=None; ui.ctx().request_repaint(); }
+    }
+    pub(super) fn prompt(&mut self,ctx:&Context,p:Palette,connected:bool) -> Option<PathBuf> {
+        let View::Installed(path,version,important)=&self.view else {return None};
+        if self.later || self.restart.is_some() {return None}
+        let mut restart=false;
+        Modal::new(Id::new("garlic-update")).frame(p.frame(false)).show(ctx,|ui|{
+            ui.set_max_width(320.0);
+            label(ui,if *important {"Важное обновление установлено"} else {"Обновление установлено"},20.0,p.text,true);
+            label(ui,format!("Garlic {} → {version}",env!("CARGO_PKG_VERSION")),14.0,p.muted,false);
+            if connected { label(ui,"При перезапуске Garlic переподключит туннель.",14.0,p.muted,false); }
+            ui.add_space(8.0);
+            restart=button(ui,p,"Перезапустить",ButtonKind::Primary).clicked();
+            if !important && button(ui,p,"Позже",ButtonKind::Quiet).clicked(){self.later=true;}
+        });
+        restart.then(|| path.clone())
     }
 }
 
@@ -267,16 +295,17 @@ mod tests {
             tag_name: format!("alpha-{version}"),
             draft: false,
             prerelease,
+            body: None,
             assets: vec![Asset {
-                name: format!("Garlic-{version}-alpha-Windows-x64.zip"),
+                name: "Garlic-Alpha-Windows-x64.exe".into(),
                 size: 1024,
                 digest: Some(format!("sha256:{}", "ab".repeat(32))),
-            }],
+            }, Asset {name:"Garlic-Alpha-Windows-x64.exe.sig".into(),size:384,digest:None}],
         }
     }
 
     #[test]
-    fn selects_newest_windows_archive_for_channel() {
+    fn selects_newest_windows_installer_for_channel() {
         let releases = || {
             let mut android = release("99.2.0", false);
             android.assets[0].name = "garlic-alpha.apk".into();
@@ -292,6 +321,19 @@ mod tests {
         assert_eq!(select(releases(), true).unwrap().tag, "alpha-99.0.10");
         assert_eq!(select(releases(), false).unwrap().tag, "alpha-99.0.2");
         assert!(select(vec![release(env!("CARGO_PKG_VERSION"), true)], true).is_none());
+    }
+    #[test]
+    fn zip_only_is_skipped_and_required_update_follows_its_channel() {
+        let mut zip=release("99.2.0",false);
+        zip.assets[0].name="Garlic-99.2.0-alpha-Windows-x64.zip".into();
+        assert!(select(vec![zip],true).is_none());
+        let make=|| {
+            let mut required=release("99.0.1",true);
+            required.body=Some("<!-- garlic:update-required -->".into());
+            vec![required, release("99.0.2", false)]
+        };
+        assert!(!select(make(),false).unwrap().important);
+        assert!(select(make(),true).unwrap().important);
     }
     #[test]
     fn download_checks_bytes_before_exposing_an_update() {

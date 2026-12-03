@@ -58,13 +58,16 @@ public class GarlicActivity extends NativeActivity {
         }
         public void onServiceDisconnected(android.content.ComponentName name) { service = null; phase = -1; starting = false; }
     };
+    private final Runnable updateTick = new Runnable() {
+        public void run() { GarlicUpdate.automatic(GarlicActivity.this); handler.postDelayed(this, 60000); }
+    };
     @Override protected void onStart() {
         super.onStart();
         bound = bindService(new Intent(this, GarlicVpn.class).setAction(GarlicVpn.CONTROL), connection, BIND_AUTO_CREATE);
-        handler.post(poll);
+        handler.post(poll); handler.postDelayed(updateTick, 1200);
     }
     @Override protected void onStop() {
-        handler.removeCallbacks(poll);
+        handler.removeCallbacks(updateTick); handler.removeCallbacks(poll);
         if (bound) { unbindService(connection); bound = false; service = null; }
         super.onStop();
     }
@@ -231,6 +234,7 @@ public class GarlicActivity extends NativeActivity {
     }
     public void setIncludePrereleases(boolean enabled) {
         getSharedPreferences("updates", MODE_PRIVATE).edit().putBoolean("includePrereleases", enabled).apply();
+        runOnUiThread(() -> GarlicUpdate.automatic(this));
     }
     public void openUpdates() {
         runOnUiThread(() -> GarlicUpdate.start(this, includePrereleases()));
