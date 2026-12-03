@@ -101,7 +101,7 @@ try {
             $keystore = $env:GARLIC_ANDROID_KEYSTORE
             if (!$keystore) { throw 'Set GARLIC_ANDROID_KEYSTORE to the release signing key path' }
             $signing = @('--ks-pass','env:GARLIC_ANDROID_STORE_PASSWORD')
-            $packageName = 'Garlic-0.9.24-alpha-Android.apk'
+            $packageName = 'Garlic-0.9.25-alpha-Android.apk'
             [xml]$xml = Get-Content -Raw -LiteralPath $androidManifest
             $androidNs = 'http://schemas.android.com/apk/res/android'
             $applicationId = 'ru.ifmain.garlic.preview'
@@ -109,11 +109,11 @@ try {
             if ($AndroidUpgradeCandidate) {
                 $applicationId = 'ru.ifmain.garlic'
                 $appLabel = 'Garlic'
-                $packageName = 'Garlic-0.9.24-alpha-Android-Upgrade.apk'
+                $packageName = 'Garlic-0.9.25-alpha-Android-Upgrade.apk'
             }
             $xml.DocumentElement.SetAttribute('package',$applicationId)
-            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'47') | Out-Null
-            $xml.DocumentElement.SetAttribute('versionName',$androidNs,$(if ($AndroidUpgradeCandidate) { '0.9.24' } else { '0.9.24-alpha' })) | Out-Null
+            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'48') | Out-Null
+            $xml.DocumentElement.SetAttribute('versionName',$androidNs,$(if ($AndroidUpgradeCandidate) { '0.9.25' } else { '0.9.25-alpha' })) | Out-Null
             $xml.DocumentElement.application.SetAttribute('label',$androidNs,$appLabel) | Out-Null
             $androidManifest = Join-Path $scratch 'AndroidManifest.xml'
             $xml.Save($androidManifest)

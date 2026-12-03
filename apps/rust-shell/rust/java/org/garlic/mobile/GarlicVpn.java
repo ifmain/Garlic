@@ -32,19 +32,33 @@ public class GarlicVpn extends VpnService {
         reset();
         phase = 2;
         String device = getSharedPreferences("garlic",MODE_PRIVATE).getString("device",null);
+        // Preserve the lease identity used by the installed legacy client.
+        java.io.File legacy = new java.io.File(getFilesDir(),"garlic/client.device.json");
+        if (legacy.isFile() && legacy.length() <= 65536) {
+            try {
+                String saved = new org.json.JSONObject(new String(java.nio.file.Files.readAllBytes(legacy.toPath()),java.nio.charset.StandardCharsets.UTF_8)).getString("device_id");
+                device = UUID.fromString(saved).toString();
+            } catch (Exception ignored) { }
+        }
         if (device == null) {
             device = UUID.randomUUID().toString();
             getSharedPreferences("garlic",MODE_PRIVATE).edit().putString("device",device).apply();
         }
         final String id = device;
+        event("Запуск системного VPN");
         worker = new Thread(() -> {
             try {
                 Builder b = new Builder().setSession("Garlic").setMtu(1500).addAddress("10.254.254.1",32)
                     .addRoute("0.0.0.0",0).addDnsServer("1.1.1.1").addDisallowedApplication(getPackageName());
                 try (ParcelFileDescriptor tun = b.establish()) {
-                    if (tun != null) runTunnel(tun.getFd(), request[0], request[1], id, getFilesDir().getAbsolutePath());
+                    if (tun == null) event("Android не разрешил создать VPN");
+                    else {
+                        event("Android создал TUN");
+                        if (!runTunnel(tun.getFd(), request[0], request[1], id, getFilesDir().getAbsolutePath()))
+                            event("Соединение с выходным узлом завершилось с ошибкой");
+                    }
                 }
-            } catch (Exception ignored) {
+            } catch (Exception error) { event("Ошибка Android: "+error.getClass().getSimpleName());
             } finally {
                 new android.os.Handler(getMainLooper()).post(() -> {
                     worker = null;
@@ -56,6 +70,12 @@ public class GarlicVpn extends VpnService {
         }, "Garlic tunnel");
         worker.start();
         return START_NOT_STICKY;
+    }
+    private synchronized void event(String message) {
+        java.io.File file=new java.io.File(getFilesDir(),"vpn-events.log");
+        try (java.io.FileWriter writer=new java.io.FileWriter(file,file.length()<32768)) {
+            writer.write(new java.util.Date()+"  "+message+"\n");
+        } catch(java.io.IOException ignored) {}
     }
     void end() {stopping = true; phase = 4; halt();}
     @Override public void onRevoke() {end(); super.onRevoke();}

@@ -66,7 +66,7 @@ impl Demo {
         if compact {
             framed(ui, p, false, 0.0, |ui| self.connection_status(ui, true));
             ui.add_space(10.0);
-            self.route_summary(ui, true);
+            if !self.android { self.route_summary(ui, true); }
             return;
         }
         label(ui, "VPN", 36.0, p.text, true);
@@ -163,7 +163,7 @@ impl Demo {
             #[cfg(windows)]
             let action=if self.connection.running() {"Отключить"} else {action};
             #[cfg(target_os="android")]
-            let action=if self.mobile_status()>0 {"Отключить"}else{action};
+            let action=if self.mobile_status()>0 {"Отключить"} else if self.mobile_login.session.as_ref().and_then(|s| s.tunnel_login()).is_none() {"Войти в подписку"} else {action};
             let width = if compact {
                 ui.available_width()
             } else {
@@ -348,7 +348,7 @@ impl Demo {
                 self.navigate(Page::External);
             }
             divider(ui, p);
-            if link(
+            if !self.android && link(
                 ui,
                 p,
                 "route",
@@ -808,7 +808,7 @@ impl Demo {
         framed(ui, p, true, 0.0, |ui| {
             section(ui, p, "Добавить приложение");
             let hint = if self.android {
-                "com.example.app"
+                ""
             } else {
                 r"C:\Apps\Example\example.exe"
             };
@@ -824,21 +824,7 @@ impl Demo {
                 hint,
                 &mut self.rule_path,
             );
-            if self.android {
-                let presets = &[
-                    ("browser", "Браузер"),
-                    ("video", "Видео"),
-                    ("mail", "Почта"),
-                ];
-                select(
-                    ui,
-                    p,
-                    "rule-preset",
-                    "Примеры приложений",
-                    &mut self.rule_path,
-                    presets,
-                );
-            } else {
+            if !self.android {
                 #[cfg(windows)]
                 if button(ui, p, "Выбрать EXE…", ButtonKind::Secondary).clicked() {
                     if let Some(path) = super::tray::choose_exe() {
@@ -895,6 +881,7 @@ impl Demo {
             .into_iter()
             .enumerate()
             {
+                if self.android && page == Page::Split { continue; }
                 if index != 0 {
                     divider(ui, p);
                 }
@@ -1019,6 +1006,15 @@ impl Demo {
     }
 
     fn updates(&mut self, ui: &mut Ui) {
+        #[cfg(target_os="android")]
+        {
+            if button(ui,self.palette,"Открыть обновления на GitHub",ButtonKind::Primary).clicked() {
+                if self.vpn_activity(|env,a| env.call_method(a,"openUpdates","()V",&[])?.v()).is_err() {
+                    self.notice=Some("Не удалось открыть GitHub.".into());
+                }
+            }
+            return;
+        }
         let p = self.palette;
         framed(ui, p, false, 0.0, |ui| {
             for (i, (id, title, detail)) in [
@@ -1044,6 +1040,16 @@ impl Demo {
     }
 
     fn logs(&mut self, ui: &mut Ui) {
+        #[cfg(target_os="android")]
+        {
+            let text=self.config.as_ref().and_then(|d|std::fs::read_to_string(d.join("vpn-events.log")).ok()).unwrap_or_default();
+            if text.is_empty() { ui.label("Пока нет событий подключения"); }
+            else {
+                if button(ui,self.palette,"Поделиться журналом",ButtonKind::Secondary).clicked(){self.share_log(&text);}
+                for line in text.lines().rev(){ui.label(line);}
+            }
+            return;
+        }
         let p = self.palette;
         framed(ui, p, false, 0.0, |ui| {
             ui.horizontal_wrapped(|ui| {

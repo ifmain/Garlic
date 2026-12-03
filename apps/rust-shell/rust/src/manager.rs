@@ -67,11 +67,6 @@ impl State {
             "Windows"
         ]);
         let (local, other) = if android { (phone, pc) } else { (pc, phone) };
-        let rules = if android {
-            json!({"browser":"vpn", "video":"direct", "mail":"direct"})
-        } else {
-            json!({r"C:\Apps\Browser\browser.exe":"vpn", r"C:\Apps\Player\player.exe":"direct", r"C:\Apps\Updater\updater.exe":"direct"})
-        };
         let mut state = Self {
             android,
             data: json!({
@@ -79,7 +74,7 @@ impl State {
                 "mode":"auto", "signedOut":false, "reserve":true, "scope":"vpn",
                 "statistics":true, "tray":true, "channel":"stable", "theme":"auto", "routes":routes(),
                 "autoResume":true, "devices":{"personal":[local,other], "work":[local]},
-                "rules":rules, "subnet":"auto", "roomCode":"", "roomLimit":ROOM_LIMIT, "apps":{}
+                "rules":{}, "subnet":"auto", "roomCode":"", "roomLimit":ROOM_LIMIT, "apps":{}
             }),
             rooms: BTreeMap::from([("LAN-DEMO".into(), ("Общая игровая".into(), "public".into()))]),
             memberships: Vec::new(),

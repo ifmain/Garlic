@@ -121,6 +121,11 @@ impl Demo {
             self.vpn_activity(|env,a| env.call_method(a,"disconnectTunnel","()V",&[])?.v())
         } else if let Some((origin,key))=self.mobile_login.session.as_ref().and_then(|s|s.tunnel_login()){
             self.vpn_activity(|env,a|{
+                let origin=match origin.trim_end_matches('/') {
+                    "https://t1.cs2u.ru:8443" | "https://t2.cs2u.ru:8443" | "https://w3.cs2u.ru:8443"
+                    | "https://194.87.111.169:8443" | "https://80.64.31.193:8443" => "https://s1.cs2u.ru:8443",
+                    _ => origin,
+                };
                 let origin=env.new_string(origin)?;
                 let key=env.new_string(key)?;
                 env.call_method(a,"connectTunnel","(Ljava/lang/String;Ljava/lang/String;)V",&[JValue::Object(&origin),JValue::Object(&key)])?.v()

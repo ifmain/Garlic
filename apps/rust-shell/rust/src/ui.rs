@@ -401,7 +401,7 @@ impl Demo {
             self.registry = Default::default();
             self.pairing_form = Default::default();
         }
-        self.page = page;
+        self.page = if self.android && page == Page::Profile { Page::Subscription } else { page };
         self.menu = false;
         self.notice = None;
     }
@@ -520,6 +520,7 @@ impl Demo {
                 .into_iter()
                 .chain([Page::Logs, Page::Settings, Page::Profile])
             {
+                if self.android && !matches!(page,Page::Vpn|Page::Subscription|Page::Devices|Page::Settings|Page::Logs) {continue;}
                 if nav_item(
                     ui,
                     p,
@@ -672,6 +673,15 @@ impl eframe::App for Demo {
                         .show(ui, |ui| self.sidebar(ui));
                 });
         }
+        #[cfg(target_os="android")]
+        {
+            let bars=self.vpn_activity(|env,a|env.call_method(a,"overlappedBars","()J",&[])?.j()).unwrap_or(0) as u64;
+            let unit=ctx.pixels_per_point();
+            let top=(bars>>32) as f32/unit;
+            let bottom=(bars as u32) as f32/unit;
+            if top>0.0 { TopBottomPanel::top("status_bar").exact_height(top).frame(Frame::new().fill(p.page)).show(ctx,|_|{}); }
+            if bottom>0.0 { TopBottomPanel::bottom("navigation_bar").exact_height(bottom).frame(Frame::new().fill(p.rail)).show(ctx,|_|{}); }
+        }
         TopBottomPanel::top("toolbar")
             .exact_height(55.0)
             .show_separator_line(false)
@@ -737,7 +747,7 @@ impl eframe::App for Demo {
                         rect.top() + 0.5,
                         Stroke::new(1.0_f32, p.line),
                     );
-                    let tabs = [Page::Vpn, Page::Routes, Page::Subscription, Page::Profile];
+                    let tabs = [Page::Vpn, if self.android { Page::Logs } else { Page::Routes }, Page::Subscription, if self.android { Page::Settings } else { Page::Profile }];
                     ui.columns(tabs.len(), |columns| {
                         for (ui, page) in columns.iter_mut().zip(tabs) {
                             let title = if page == Page::Profile {

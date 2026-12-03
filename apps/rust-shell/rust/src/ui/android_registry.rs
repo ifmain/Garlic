@@ -77,10 +77,17 @@ fn sole_legacy(
     now: u64,
 ) -> Option<(String, LegacySession)> {
     // Don't infer which account was active merely because another one expired.
-    if entries.len() != 1 {
+    let first = entries.values().next()?;
+    if entries.values().any(|entry| entry.token != first.token) {
         return None;
     }
-    entries.into_iter().next().filter(|(url, session)| valid_legacy(url, session, now))
+    entries.into_iter().filter(|(url, session)| valid_legacy(url, session, now))
+        .min_by_key(|(url,_)| match url.as_str() {
+            "https://s1.cs2u.ru:8443" => 0,
+            "https://s2.cs2u.ru:8443" => 1,
+            "https://212.34.147.227:8443" | "https://s3.cs2u.ru:8443" => 2,
+            _ => 3,
+        })
 }
 
 fn legacy_access(origin: &str, session: LegacySession, directory: Option<&Path>)
@@ -337,7 +344,10 @@ impl Demo {
                     self.mobile_login.session = Some(access);
                     self.registry = RegistryView::Ready(subscription);
                 }
-                Ok((_, Err(error))) => self.notice = Some(error.into()),
+                Ok((access, Err(error))) => {
+                    self.mobile_login.session = Some(access);
+                    self.notice = Some(error.into());
+                },
                 Err(TryRecvError::Disconnected) => {
                     self.notice = Some("Не удалось восстановить подписку автоматически.".into());
                 }
@@ -374,6 +384,9 @@ mod tests {
         assert!(sole_legacy(BTreeMap::new(), 10).is_none());
         assert!(sole_legacy([saved(expected, 10)].into(), 10).is_none());
         assert!(sole_legacy([saved("http://fixture.invalid/", 11)].into(), 10).is_none());
-        assert!(sole_legacy([saved(expected, 11), saved("https://another.invalid/", 9)].into(), 10).is_none());
+        assert!(sole_legacy([saved(expected, 11), saved("https://another.invalid/", 9)].into(), 10).is_some());
+        let (url,mut other)=saved("https://other.invalid/",12);
+        other.token="different".into();
+        assert!(sole_legacy([saved(expected,11),(url,other)].into(),10).is_none());
     }
 }

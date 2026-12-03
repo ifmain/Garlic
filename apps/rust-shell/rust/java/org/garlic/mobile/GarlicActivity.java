@@ -115,6 +115,54 @@ public class GarlicActivity extends NativeActivity {
             }
         }
     }
+    private volatile long barOverlap;
+    private static android.view.View surface(android.view.View view) {
+        if (view instanceof android.view.SurfaceView) return view;
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group=(android.view.ViewGroup)view;
+            for (int i=0;i<group.getChildCount();i++) {
+                android.view.View child=surface(group.getChildAt(i));
+                if (child!=null) return child;
+            }
+        }
+        return null;
+    }
+    private void updateBars() {
+        android.view.View decor=getWindow().getDecorView(), content=surface(decor);
+        android.view.WindowInsets insets=decor.getRootWindowInsets();
+        if (content==null || insets==null) return;
+        int[] xy=new int[2]; content.getLocationOnScreen(xy);
+        android.graphics.Point display=new android.graphics.Point();
+        getWindowManager().getDefaultDisplay().getRealSize(display);
+        int top=insets.getStableInsetTop(),bottom=insets.getStableInsetBottom();
+        if (android.os.Build.VERSION.SDK_INT>=30) {
+            android.graphics.Insets bars=insets.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+            top=bars.top; bottom=bars.bottom;
+        }
+        barOverlap=((long)Math.max(0,top-xy[1])<<32) |
+            (long)Math.max(0,xy[1]+content.getHeight()-(display.y-bottom));
+    }
+    @Override protected void onCreate(android.os.Bundle state) {
+        super.onCreate(state);
+        getWindow().getDecorView().getViewTreeObserver().addOnGlobalLayoutListener(this::updateBars);
+    }
+    public long overlappedBars() {return barOverlap;}
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) {
+            getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN |
+                android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+            if (android.os.Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(true);
+            getWindow().getDecorView().setSystemUiVisibility(0);
+            if (android.os.Build.VERSION.SDK_INT>=30 && getWindow().getInsetsController()!=null)
+                getWindow().getInsetsController().show(android.view.WindowInsets.Type.systemBars());
+            getWindow().getDecorView().post(this::updateBars);
+        }
+    }
+    public void openUpdates() {
+        runOnUiThread(() -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/ifmain/Garlic/releases"))));
+    }
     public int tunnelStatus() {return GarlicVpn.status();}
     public void disconnectTunnel() {
         runOnUiThread(() -> {
