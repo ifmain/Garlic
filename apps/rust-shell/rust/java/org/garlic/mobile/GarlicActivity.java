@@ -66,10 +66,6 @@ public class GarlicActivity extends NativeActivity {
         bound = bindService(new Intent(this, GarlicVpn.class).setAction(GarlicVpn.CONTROL), connection, BIND_AUTO_CREATE);
         handler.post(poll); handler.postDelayed(updateTick, 1200);
     }
-    @Override public void onWindowFocusChanged(boolean hasFocus) {
-        super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) GarlicUpdate.foreground(this);
-    }
     @Override protected void onStop() {
         GarlicUpdate.stopped();
         handler.removeCallbacks(updateTick); handler.removeCallbacks(poll);
@@ -225,6 +221,7 @@ public class GarlicActivity extends NativeActivity {
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         if (focused) {
+            GarlicUpdate.foreground(this);
             getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN |
                 android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
             if (android.os.Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(true);
