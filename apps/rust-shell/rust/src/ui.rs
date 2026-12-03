@@ -487,7 +487,7 @@ impl Demo {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             if let Some(logo) = &self.logo {
-                ui.add(Image::new((logo.id(), vec2(23.0, 27.0))).tint(p.text));
+                ui.add(Image::new((logo.id(), vec2(32.0, 32.0))).tint(p.text));
             }
             label(ui, "Garlic", 22.0, p.text, true);
         });
@@ -712,7 +712,7 @@ impl eframe::App for Demo {
                         }
                         if compact {
                             if let Some(logo) = &self.logo {
-                                ui.add(Image::new((logo.id(), vec2(20.0, 24.0))).tint(p.text));
+                                ui.add(Image::new((logo.id(), vec2(32.0, 32.0))).tint(p.text));
                             }
                             label(ui, "Garlic", 21.0, p.text, true);
                         } else {

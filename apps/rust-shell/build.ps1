@@ -90,8 +90,14 @@ try {
         $resources = Join-Path $scratch 'android-res'
         $compiledResources = Join-Path $scratch 'android-res.zip'
         New-Item -ItemType Directory -Path (Join-Path $resources 'drawable') | Out-Null
-        Copy-Item -LiteralPath (Join-Path $rust 'assets/garlic-mark.png') -Destination (Join-Path $resources 'drawable/garlic_mark.png')
-        Copy-Item -LiteralPath (Join-Path $rust 'assets/garlic_icon.xml') -Destination (Join-Path $resources 'drawable')
+        $brandResources = Join-Path $repo 'apps/android/app/res'
+        foreach ($density in 'mdpi','hdpi','xhdpi','xxhdpi','xxxhdpi') {
+            foreach ($asset in "mipmap-$density/ic_launcher.png","drawable-$density/ic_garlic_notification.png") {
+                $target = Join-Path $resources $asset
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+                Copy-Item -LiteralPath (Join-Path $brandResources $asset) -Destination $target
+            }
+        }
         Run (Join-Path $androidTools 'aapt2.exe') @('compile','--dir',$resources,'-o',$compiledResources)
         $androidManifest = Join-Path $rust 'AndroidManifest.xml'
         $packageName = 'Garlic-Demo-Android.apk'
@@ -101,7 +107,7 @@ try {
             $keystore = $env:GARLIC_ANDROID_KEYSTORE
             if (!$keystore) { throw 'Set GARLIC_ANDROID_KEYSTORE to the release signing key path' }
             $signing = @('--ks-pass','env:GARLIC_ANDROID_STORE_PASSWORD')
-            $packageName = 'Garlic-0.9.25-alpha-Android.apk'
+            $packageName = 'Garlic-0.9.26-alpha-Android.apk'
             [xml]$xml = Get-Content -Raw -LiteralPath $androidManifest
             $androidNs = 'http://schemas.android.com/apk/res/android'
             $applicationId = 'ru.ifmain.garlic.preview'
@@ -109,11 +115,11 @@ try {
             if ($AndroidUpgradeCandidate) {
                 $applicationId = 'ru.ifmain.garlic'
                 $appLabel = 'Garlic'
-                $packageName = 'Garlic-0.9.25-alpha-Android-Upgrade.apk'
+                $packageName = 'Garlic-0.9.26-alpha-Android-Upgrade.apk'
             }
             $xml.DocumentElement.SetAttribute('package',$applicationId)
-            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'48') | Out-Null
-            $xml.DocumentElement.SetAttribute('versionName',$androidNs,$(if ($AndroidUpgradeCandidate) { '0.9.25' } else { '0.9.25-alpha' })) | Out-Null
+            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'49') | Out-Null
+            $xml.DocumentElement.SetAttribute('versionName',$androidNs,$(if ($AndroidUpgradeCandidate) { '0.9.26' } else { '0.9.26-alpha' })) | Out-Null
             $xml.DocumentElement.application.SetAttribute('label',$androidNs,$appLabel) | Out-Null
             $androidManifest = Join-Path $scratch 'AndroidManifest.xml'
             $xml.Save($androidManifest)

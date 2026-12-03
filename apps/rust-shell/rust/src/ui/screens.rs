@@ -118,10 +118,10 @@ impl Demo {
             ui.add_space(if compact { 22.0 } else { 42.0 });
             let (tile, _) = ui.allocate_exact_size(Vec2::splat(62.0), Sense::hover());
             ui.painter().rect_filled(tile, 16, p.surface);
-            if let Some(logo) = self.logo.as_ref().filter(|_| !compact || connected) {
+            if let Some(logo) = self.logo.as_ref() {
                 ui.painter().image(
                     logo.id(),
-                    Rect::from_center_size(tile.center(), vec2(27.0, 32.0)),
+                    Rect::from_center_size(tile.center(), vec2(40.0, 40.0)),
                     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                     p.text,
                 );

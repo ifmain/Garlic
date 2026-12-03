@@ -22,7 +22,7 @@ public class GarlicVpn extends VpnService {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel("tunnel", "Подключение", NotificationManager.IMPORTANCE_LOW));
-        startForeground(17, new Notification.Builder(this,"tunnel").setSmallIcon(android.R.drawable.ic_lock_lock)
+        startForeground(17, new Notification.Builder(this,"tunnel").setSmallIcon(getResources().getIdentifier("ic_garlic_notification","drawable",getPackageName()))
             .setContentTitle("Garlic · TrustTunnel").setOngoing(true).build());
         if (worker != null) return START_NOT_STICKY;
         String[] request = GarlicActivity.takeRequest();
