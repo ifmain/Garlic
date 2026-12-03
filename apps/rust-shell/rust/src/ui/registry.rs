@@ -58,7 +58,6 @@ pub(super) struct PairingForm {
     #[cfg(windows)] origin:String,
     #[cfg(windows)] key:String,
     pub(super) qr: super::pairing_qr::PairingQr,
-    name: String,
     code: String,
 }
 
@@ -418,17 +417,10 @@ impl Demo {
                 |ui| {
                     label(
                         ui,
-                        "Введите имя устройства и код с его экрана.",
+                        "Введите код с экрана устройства.",
                         14.0,
                         p.muted,
                         false,
-                    );
-                    input(
-                        ui,
-                        p,
-                        TextEdit::singleline(&mut self.pairing_form.name)
-                            .hint_text("Имя устройства")
-                            .char_limit(128),
                     );
                     input(
                         ui,
@@ -438,8 +430,7 @@ impl Demo {
                             .hint_text("Код привязки")
                             .char_limit(256),
                     );
-                    let ready = !self.pairing_form.name.trim().is_empty()
-                        && self.pairing_form.code.trim().starts_with("garlic:pair:v1:");
+                    let ready = self.pairing_form.code.trim().starts_with("garlic:pair:v1:");
                     if ui
                         .add_enabled_ui(ready, |ui| button(ui, p, "Привязать", ButtonKind::Primary))
                         .inner
@@ -449,7 +440,7 @@ impl Demo {
                         self.load_registry(
                             ui.ctx(),
                             Operation::Approve {
-                                name: form.name,
+                                name: "Garlic".into(),
                                 code: form.code.trim().to_owned(),
                             },
                         );

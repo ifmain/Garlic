@@ -365,9 +365,10 @@ impl Access {
         let mut live: Value = serde_json::from_slice(&data)
             .map_err(|_| "Сервер вернул неизвестный формат подписки.")?;
         if read_only && self.key.is_some() && live["id"].is_string() {
-            if live["devices"].as_array().is_some_and(|rows|!rows.iter().any(|row|row["id"]==id)) {
+            let current = live["devices"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == id));
+            if live["devices"].is_array() && current.is_none_or(|row| row["name"] != "Garlic для Android") {
                 let (code,_)=super::pairing_qr::android_proof(app,"garlic:pair:v1:",b"Garlic subscription pairing v1\0")?;
-                match call("/v1/subscription/pair/approve",Some(serde_json::json!({"code":code,"name":"Garlic Legacy"}))) {
+                match call("/v1/subscription/pair/approve",Some(serde_json::json!({"code":code,"name":"Garlic для Android"}))) {
                     Ok(_) => (),
                     Err(error) => {
                         let mut sub: Subscription = serde_json::from_value(live).map_err(|_| "Не удалось прочитать подписку.")?;

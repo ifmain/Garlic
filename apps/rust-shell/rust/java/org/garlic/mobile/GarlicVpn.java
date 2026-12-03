@@ -10,7 +10,21 @@ import java.util.UUID;
 
 public class GarlicVpn extends VpnService {
     static { System.loadLibrary("garlic_demo"); }
-    static volatile GarlicVpn instance;
+    static final String CONTROL = "org.garlic.mobile.VPN_CONTROL";
+    static final int QUERY = 1, STOP = 2;
+    private String route = "";
+    private final android.os.Messenger control = new android.os.Messenger(new android.os.Handler(android.os.Looper.getMainLooper(), message -> {
+        if (message.what == STOP && worker != null) end();
+        if (message.replyTo != null) {
+            android.os.Message reply = android.os.Message.obtain(null, QUERY, status(), 0);
+            reply.getData().putString("route", route);
+            try { message.replyTo.send(reply); } catch (android.os.RemoteException ignored) { }
+        }
+        return true;
+    }));
+    @Override public android.os.IBinder onBind(Intent intent) {
+        return CONTROL.equals(intent.getAction()) ? control.getBinder() : super.onBind(intent);
+    }
     static volatile int phase;
     private static native void reset();
     private static native void halt();
@@ -29,9 +43,9 @@ public class GarlicVpn extends VpnService {
                 android.app.PendingIntent.FLAG_IMMUTABLE))
             .setOnlyAlertOnce(true).setOngoing(true).build());
         if (worker != null) return START_NOT_STICKY;
-        String[] request = GarlicActivity.takeRequest();
-        if (request == null) { stopSelf(); return START_NOT_STICKY; }
-        instance = this;
+        String[] request = intent == null ? null : intent.getStringArrayExtra("request");
+        if (request == null || request.length != 3) { stopSelf(); return START_NOT_STICKY; }
+        route = intent.getStringExtra("route");
         stopping = false;
         reset();
         phase = 2;
@@ -67,7 +81,7 @@ public class GarlicVpn extends VpnService {
                 new android.os.Handler(getMainLooper()).post(() -> {
                     worker = null;
                     phase = stopping ? 0 : -1;
-                    instance = null;
+                    stopForeground(STOP_FOREGROUND_REMOVE);
                     stopSelf();
                 });
             }

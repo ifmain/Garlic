@@ -554,10 +554,10 @@ impl Api {
     fn bind_installation(&self, settings: &Settings, endpoint: &str, token: &str, mut live: Value) -> Result<Value, StateError> {
         let devices = live["devices"].as_array().ok_or("invalid subscription response")?;
         let proof = crate::subscription_pairing::generate(settings)?;
-        let bound = devices.iter().any(|row| row["id"] == proof["id"]);
+        let bound = devices.iter().any(|row| row["id"] == proof["id"] && row["name"] == "Garlic для Windows");
         live["current_device_id"] = proof["id"].clone();
         if bound { return Ok(live); }
-        let name = std::env::var("COMPUTERNAME").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "Garlic Legacy".into());
+        let name = "Garlic для Windows";
         let pair = json!({"code":proof["code"], "name":name});
         if self.call(endpoint, Method::POST, "/v1/subscription/pair/approve", Some(token), None, Some(&pair)).is_err() {
             live["enrollment_error"] = json!("Сервер не подтвердил привязку этого компьютера. Проверьте доступ и лимит устройств.");

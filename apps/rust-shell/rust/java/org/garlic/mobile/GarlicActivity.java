@@ -27,29 +27,63 @@ public class GarlicActivity extends NativeActivity {
     public void backgroundClient() { runOnUiThread(() -> moveTaskToBack(true)); }
 
     private byte[] reserveBytes;
-    private static volatile String[] pending;
-    static synchronized String[] takeRequest() {
-        String[] result = pending;
-        pending = null;
-        return result;
+    private String[] pending;
+    private volatile int phase;
+    private volatile String actualOrigin = "";
+    private android.os.Messenger service;
+    private boolean bound, starting;
+    private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final android.os.Messenger replies = new android.os.Messenger(new android.os.Handler(android.os.Looper.getMainLooper(), msg -> {
+        if (msg.arg1 != 0 || !starting) {
+            phase = msg.arg1;
+            starting = false;
+            String value = msg.getData().getString("route");
+            if (value != null) actualOrigin = value;
+        }
+        return true;
+    }));
+    private void command(int what) {
+        if (service == null) return;
+        android.os.Message msg = android.os.Message.obtain(null, what);
+        msg.replyTo = replies;
+        try { service.send(msg); } catch (android.os.RemoteException ignored) { phase = -1; starting = false; }
     }
-    private static volatile String actualOrigin = "";
+    private final Runnable poll = new Runnable() {
+        public void run() { command(GarlicVpn.QUERY); handler.postDelayed(this, 500); }
+    };
+    private final android.content.ServiceConnection connection = new android.content.ServiceConnection() {
+        public void onServiceConnected(android.content.ComponentName name, android.os.IBinder binder) {
+            service = new android.os.Messenger(binder);
+            command(GarlicVpn.QUERY);
+        }
+        public void onServiceDisconnected(android.content.ComponentName name) { service = null; phase = -1; starting = false; }
+    };
+    @Override protected void onStart() {
+        super.onStart();
+        bound = bindService(new Intent(this, GarlicVpn.class).setAction(GarlicVpn.CONTROL), connection, BIND_AUTO_CREATE);
+        handler.post(poll);
+    }
+    @Override protected void onStop() {
+        handler.removeCallbacks(poll);
+        if (bound) { unbindService(connection); bound = false; service = null; }
+        super.onStop();
+    }
     public String connectedOrigin() { return actualOrigin; }
     public void connectTunnel(String origin, String key, String mode) {
         runOnUiThread(() -> {
-            if (GarlicVpn.phase != 0 && GarlicVpn.phase != -1) return;
+            if (phase != 0 && phase != -1) return;
             actualOrigin = mode.equals("dev") ? "Dev Connection · резерв HTTPS" : (mode.startsWith("trust") ? "TrustTunnel" : "Garlic") + " · " + (mode.endsWith("-ru") ? "T1/T2" : origin);
             pending = new String[]{origin, key, mode};
-            GarlicVpn.phase = 1;
+            phase = 1; starting = true;
             try {
                 Intent consent = VpnService.prepare(this);
                 if (consent == null) launch(); else startActivityForResult(consent, REQUEST_VPN);
             } catch (RuntimeException e) { fail(); }
         });
     }
-    private void fail() { takeRequest(); GarlicVpn.phase = -1; }
+    private void fail() { pending = null; starting = false; phase = -1; }
     private void launch() {
-        try {startForegroundService(new Intent(this, GarlicVpn.class));}
+        try {startForegroundService(new Intent(this, GarlicVpn.class).putExtra("request", pending).putExtra("route", actualOrigin)); pending = null;}
         catch (RuntimeException e) {fail(); return;}
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
@@ -129,7 +163,7 @@ public class GarlicActivity extends NativeActivity {
             else android.widget.Toast.makeText(this, "Android не разрешил установку обновления.", android.widget.Toast.LENGTH_LONG).show();
             return;
         }
-        if (request == REQUEST_VPN && GarlicVpn.phase == 1) {
+        if (request == REQUEST_VPN && phase == 1) {
             if (result == Activity.RESULT_OK) launch(); else fail();
         } else if (request == REQUEST_RESERVE) {
             final int token = pendingReservePick();
@@ -201,11 +235,10 @@ public class GarlicActivity extends NativeActivity {
     public void openUpdates() {
         runOnUiThread(() -> GarlicUpdate.start(this, includePrereleases()));
     }
-    public int tunnelStatus() {return GarlicVpn.status();}
+    public int tunnelStatus() {return phase;}
     public void disconnectTunnel() {
         runOnUiThread(() -> {
-            takeRequest();
-            if (GarlicVpn.instance != null) GarlicVpn.instance.end(); else GarlicVpn.phase = 0;
+            pending = null; starting = false; command(GarlicVpn.STOP);
         });
     }
 }

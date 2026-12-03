@@ -28,6 +28,8 @@ pub(crate) fn generate(settings: &Settings) -> Result<Value, StateError> {
     rng.fill(&mut body[32..64])
         .map_err(|_| "secure random source unavailable")?;
     let expires = i64::try_from(settings::time())? + LIFETIME_SECS - 30;
+    // Signed platform marker followed by 160 random nonce bits.
+    body[32..44].copy_from_slice(b"GarlicOS:win");
     body[64..].copy_from_slice(&expires.to_be_bytes());
     let signature = key.sign(&signing_message(&body));
     let bytes = [body.as_slice(), signature.as_ref()].concat();

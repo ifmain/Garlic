@@ -5,7 +5,7 @@
 
 一款适用于 Android 和 Windows 的自托管 VPN。你可以在自己的 Linux 服务器上部署节点，自行决定客户端从哪里接入，以及流量从哪里访问互联网。
 
-**[下载 Windows x64 版](https://github.com/ifmain/Garlic/releases/download/alpha-0.9.30/Garlic-0.9.30-alpha-Windows-x64.zip) · [下载 Android 版](https://github.com/ifmain/Garlic/releases/download/alpha-0.9.30/garlic-alpha.apk) · [从源码构建](docs/build.md)**
+**[下载 Windows x64 版](https://github.com/ifmain/Garlic/releases/download/alpha-0.9.31/Garlic-0.9.31-alpha-Windows-x64.zip) · [下载 Android 版](https://github.com/ifmain/Garlic/releases/download/alpha-0.9.31/garlic-alpha.apk) · [从源码构建](docs/build.md)**
 
 ## ∞ Infinity
 
