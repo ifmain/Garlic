@@ -227,9 +227,10 @@ pub fn run(
                     .unwrap()
                     .insert(0, "system".into());
             }
-            if !android {
+            {
+                let heading = if android { "/system/fonts/Roboto-Bold.ttf".to_owned() } else {
                 let heading = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into())
-                    + "/Fonts/seguisb.ttf";
+                    + "/Fonts/seguisb.ttf"; heading };
                 if let Ok(data) = std::fs::read(heading) {
                     fonts
                         .font_data
@@ -309,6 +310,10 @@ pub fn run(
             };
             #[cfg(windows)]
             if std::env::args_os().any(|arg|arg=="--local-proxy"){demo.command("scope","proxy",&[]);}
+            #[cfg(target_os = "android")]
+            if let Some(country) = demo.config.as_ref().and_then(|d| std::fs::read_to_string(d.join("route-country")).ok()) {
+                if matches!(country.as_str(), "de" | "nl") { demo.route = country; demo.manual = true; }
+            }
             if demo.verify.is_none() {
                 if let Some(theme) = demo
                     .config
@@ -401,7 +406,7 @@ impl Demo {
             self.registry = Default::default();
             self.pairing_form = Default::default();
         }
-        self.page = if self.android && page == Page::Profile { Page::Subscription } else { page };
+        self.page = page;
         self.menu = false;
         self.notice = None;
     }
@@ -520,7 +525,7 @@ impl Demo {
                 .into_iter()
                 .chain([Page::Logs, Page::Settings, Page::Profile])
             {
-                if self.android && !matches!(page,Page::Vpn|Page::Subscription|Page::Devices|Page::Settings|Page::Logs) {continue;}
+                if self.android && !matches!(page,Page::Vpn|Page::Subscription|Page::Devices|Page::Settings|Page::Logs|Page::Routes|Page::Profile) {continue;}
                 if nav_item(
                     ui,
                     p,
@@ -538,11 +543,11 @@ impl Demo {
         }
         if let Some(notice) = self.notice.clone() {
             p.frame(true).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    label(ui, notice, 13.0, p.text, false);
-                    if button(ui, p, "Закрыть", ButtonKind::Quiet).clicked() {
-                        self.notice = None;
-                    }
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 42.0).max(1.0);
+                    ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| { label(ui, notice, 13.0, p.text, false); });
+                    if ui.button("×").on_hover_text("Закрыть").clicked() { self.notice = None; }
                 });
             });
             ui.add_space(8.0);
@@ -679,8 +684,8 @@ impl eframe::App for Demo {
             let unit=ctx.pixels_per_point();
             let top=(bars>>32) as f32/unit;
             let bottom=(bars as u32) as f32/unit;
-            if top>0.0 { TopBottomPanel::top("status_bar").exact_height(top).frame(Frame::new().fill(p.page)).show(ctx,|_|{}); }
-            if bottom>0.0 { TopBottomPanel::bottom("navigation_bar").exact_height(bottom).frame(Frame::new().fill(p.rail)).show(ctx,|_|{}); }
+            if top>0.0 { TopBottomPanel::top("status_bar").show_separator_line(false).exact_height(top).frame(Frame::new().fill(p.page)).show(ctx,|_|{}); }
+            if bottom>0.0 { TopBottomPanel::bottom("navigation_bar").show_separator_line(false).exact_height(bottom).frame(Frame::new().fill(p.rail)).show(ctx,|_|{}); }
         }
         TopBottomPanel::top("toolbar")
             .exact_height(55.0)
@@ -747,7 +752,7 @@ impl eframe::App for Demo {
                         rect.top() + 0.5,
                         Stroke::new(1.0_f32, p.line),
                     );
-                    let tabs = [Page::Vpn, if self.android { Page::Logs } else { Page::Routes }, Page::Subscription, if self.android { Page::Settings } else { Page::Profile }];
+                    let tabs = [Page::Vpn, Page::Routes, Page::Subscription, Page::Profile];
                     ui.columns(tabs.len(), |columns| {
                         for (ui, page) in columns.iter_mut().zip(tabs) {
                             let title = if page == Page::Profile {

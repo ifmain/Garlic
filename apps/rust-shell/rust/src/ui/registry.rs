@@ -12,6 +12,8 @@ use std::{
 
 #[derive(Deserialize)]
 pub(super) struct Subscription {
+    #[serde(skip)]
+    pub(super) enrollment_error: Option<&'static str>,
     display_name: String,
     device_limit: Option<u64>,
     devices: Vec<Device>,
@@ -241,6 +243,7 @@ impl Demo {
         let can_manage = true;
         match &self.registry {
             RegistryView::Ready(sub) => {
+                if let Some(error) = sub.enrollment_error { label(ui, format!("Привязка этого устройства: {error}"), 14.0, p.text, false); }
                 let count = sub.devices.len();
                 let panel = Color32::from_gray(34);
                 let ink = Color32::from_gray(247);

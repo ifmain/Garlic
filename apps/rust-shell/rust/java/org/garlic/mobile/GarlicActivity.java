@@ -19,9 +19,12 @@ public class GarlicActivity extends NativeActivity {
         pending = null;
         return result;
     }
+    private static volatile String actualOrigin = "";
+    public String connectedOrigin() { return actualOrigin; }
     public void connectTunnel(String origin, String key) {
         runOnUiThread(() -> {
             if (GarlicVpn.phase != 0 && GarlicVpn.phase != -1) return;
+            actualOrigin = origin;
             pending = new String[]{origin, key};
             GarlicVpn.phase = 1;
             try {
@@ -101,6 +104,10 @@ public class GarlicActivity extends NativeActivity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == 8217) {
+            if (getPackageManager().canRequestPackageInstalls()) GarlicUpdate.install(this);
+            return;
+        }
         if (request == REQUEST_VPN && GarlicVpn.phase == 1) {
             if (result == Activity.RESULT_OK) launch(); else fail();
         } else if (request == REQUEST_RESERVE) {
@@ -154,7 +161,7 @@ public class GarlicActivity extends NativeActivity {
         }
     }
     public void openUpdates() {
-        runOnUiThread(() -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/ifmain/Garlic/releases"))));
+        runOnUiThread(() -> GarlicUpdate.start(this));
     }
     public int tunnelStatus() {return GarlicVpn.status();}
     public void disconnectTunnel() {

@@ -115,11 +115,35 @@ impl Demo {
     pub(super) fn mobile_status(&self) -> i32 {
         self.vpn_activity(|env,a|env.call_method(a,"tunnelStatus","()I",&[])?.i()).unwrap_or(-1)
     }
+    pub(super) fn select_mobile_route(&mut self, id: &str) {
+        let Some(dir) = self.config.as_ref() else { return };
+        if std::fs::write(dir.join("route-country"), id).is_err() {
+            self.notice = Some("Не удалось сохранить маршрут.".into());
+            return;
+        }
+        self.manual = id != "auto";
+        self.route = id.into();
+    }
+
     pub(super) fn toggle_mobile(&mut self) -> bool {
         let status=self.mobile_status();
         let result=if status>0 {
             self.vpn_activity(|env,a| env.call_method(a,"disconnectTunnel","()V",&[])?.v())
         } else if let Some((origin,key))=self.mobile_login.session.as_ref().and_then(|s|s.tunnel_login()){
+            let origin = origin.trim_end_matches('/');
+            let fleet = matches!(origin, "https://s1.cs2u.ru:8443" | "https://s2.cs2u.ru:8443" |
+                "https://s3.cs2u.ru:8443" | "https://212.34.147.227:8443" | "https://t1.cs2u.ru:8443" |
+                "https://t2.cs2u.ru:8443" | "https://w3.cs2u.ru:8443" | "https://194.87.111.169:8443" |
+                "https://80.64.31.193:8443");
+            if self.manual && !fleet {
+                self.notice = Some("Для этой подписки доступен автоматический маршрут её сервера.".into());
+                return false;
+            }
+            let origin = match (self.manual, self.route.as_str()) {
+                (true,"de") => "https://s1.cs2u.ru:8443",
+                (true,"nl") => "https://212.34.147.227:8443",
+                _ => origin,
+            };
             self.vpn_activity(|env,a|{
                 let origin=match origin.trim_end_matches('/') {
                     "https://t1.cs2u.ru:8443" | "https://t2.cs2u.ru:8443" | "https://w3.cs2u.ru:8443"
@@ -132,7 +156,6 @@ impl Demo {
             })
         } else {
             self.navigate(Page::Subscription);
-            self.notice=Some("Для подключения войдите по ключу подписки.".into());
             return false
         };
         if result.is_err(){self.notice=Some("Не удалось открыть службу подключения Android.".into());}

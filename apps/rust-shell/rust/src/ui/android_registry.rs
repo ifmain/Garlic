@@ -231,12 +231,9 @@ impl Access {
                 &client,
             )
         });
-        if matches!(operation, Operation::Read) {
-            if let Some(view) = cloud.as_ref().and_then(|c| c.read()) {
-                return Ok(view);
-            }
-        } else if let Some(cloud) = &cloud {
-            cloud.forget()?;
+        let read_only=matches!(operation, Operation::Read);
+        if !read_only {
+            if let Some(cloud)=&cloud {cloud.forget()?;}
         }
         let call = |path, body: Option<Value>| {
             let url = self
@@ -260,6 +257,7 @@ impl Access {
                     Err("Подтвердите QR-код на устройстве с доступом к подписке.")
                 }
                 401 | 403 => Err("Сервер отклонил ключ подписки."),
+                500..=599 => Err("Координатор временно недоступен."),
                 409 => Err("Проверьте срок действия кода и число свободных слотов."),
                 _ => Err("Координатор не подтвердил операцию."),
             }
@@ -285,7 +283,7 @@ impl Access {
         use std::io::Read;
         let mut data = Vec::new();
         let response = if self.key.is_some() {
-            call("/v1/subscription/me", None)?
+            call("/v1/subscription/me", None)
         } else {
             let (proof, _) = super::pairing_qr::android_proof(
                 app,
@@ -295,7 +293,13 @@ impl Access {
             call(
                 "/v1/subscription/device/view",
                 Some(serde_json::json!({"proof":proof})),
-            )?
+            )
+        };
+        let response = match response {
+            Ok(value) => value,
+            Err(error @ ("Проверьте подключение и сертификат сервера." | "Координатор временно недоступен.")) if read_only =>
+                return cloud.as_ref().and_then(|c| c.read()).ok_or(error),
+            Err(error) => return Err(error),
         };
         response
             .take(4_194_305)
@@ -304,8 +308,26 @@ impl Access {
         if data.len() > 4_194_304 {
             return Err("Слишком большой ответ сервера.");
         }
-        let live: Value = serde_json::from_slice(&data)
+        let mut live: Value = serde_json::from_slice(&data)
             .map_err(|_| "Сервер вернул неизвестный формат подписки.")?;
+        if read_only && self.key.is_some() && live["id"].is_string() {
+            let installation=super::android_identity::signing_key(app)?.verifying_key();
+            let id:String=installation.as_bytes().iter().map(|b|format!("{b:02x}")).collect();
+            if live["devices"].as_array().is_some_and(|rows|!rows.iter().any(|row|row["id"]==id)) {
+                let (code,_)=super::pairing_qr::android_proof(app,"garlic:pair:v1:",b"Garlic subscription pairing v1\0")?;
+                match call("/v1/subscription/pair/approve",Some(serde_json::json!({"code":code,"name":"Garlic Legacy"}))) {
+                    Ok(_) => (),
+                    Err(error) => {
+                        let mut sub: Subscription = serde_json::from_value(live).map_err(|_| "Не удалось прочитать подписку.")?;
+                        sub.enrollment_error = Some(error);
+                        return Ok(sub);
+                    }
+                }
+                let mut updated=Vec::new();
+                call("/v1/subscription/me",None)?.take(4_194_305).read_to_end(&mut updated).map_err(|_|"Не удалось прочитать подписку.")?;
+                live=serde_json::from_slice(&updated).map_err(|_|"Сервер вернул неизвестный формат подписки.")?;
+            }
+        }
         if let Some(cloud) = cloud {
             let _ = cloud.forget();
             if live.get("snapshot_download").is_some() {

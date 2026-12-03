@@ -64,9 +64,9 @@ impl Demo {
     fn vpn(&mut self, ui: &mut Ui, compact: bool) {
         let p = self.palette;
         if compact {
-            framed(ui, p, false, 0.0, |ui| self.connection_status(ui, true));
+            self.connection_status(ui, true);
             ui.add_space(10.0);
-            if !self.android { self.route_summary(ui, true); }
+            self.route_summary(ui, true);
             return;
         }
         label(ui, "VPN", 36.0, p.text, true);
@@ -118,7 +118,7 @@ impl Demo {
             ui.add_space(if compact { 22.0 } else { 42.0 });
             let (tile, _) = ui.allocate_exact_size(Vec2::splat(62.0), Sense::hover());
             ui.painter().rect_filled(tile, 16, p.surface);
-            if let Some(logo) = self.logo.as_ref() {
+            if let Some(logo) = self.logo.as_ref().filter(|_| !compact) {
                 ui.painter().image(
                     logo.id(),
                     Rect::from_center_size(tile.center(), vec2(40.0, 40.0)),
@@ -139,7 +139,7 @@ impl Demo {
             #[cfg(windows)]
             let title=self.connection.status();
             #[cfg(target_os="android")]
-            let title=match self.mobile_status(){1=>"Разрешение Android",2=>"Подключение…",3=>"Подключено",4=>"Отключение…",-1=>"Сбой подключения",_=>"Не подключено"};
+            let title=match self.mobile_status(){1=>"Разрешение Android",2=>"Подключение…",3=>"VPN подключён",4=>"Отключение…",-1=>"Сбой подключения",_=>"VPN отключён"};
             label(ui, title, if compact { 32.0 } else { 28.0 }, p.text, true);
             label(
                 ui,
@@ -208,14 +208,18 @@ impl Demo {
                     false,
                 );
             }
+            #[cfg(target_os="android")]
+            let auto = !self.manual;
+            #[cfg(not(target_os="android"))]
             let auto = self.text("mode") == "auto";
             ui.horizontal(|ui| {
                 if ui.selectable_label(auto, "Авто").clicked() {
-                    self.manual = false;
-                    self.command("auto", "", &[]);
+                    #[cfg(target_os="android")]
+                    self.select_mobile_route("auto");
+                    #[cfg(not(target_os="android"))]
+                    { self.manual = false; self.command("auto", "", &[]); }
                 }
                 if ui.selectable_label(!auto, "Вручную").clicked() {
-                    self.manual = true;
                     self.navigate(Page::Routes);
                 }
             });
@@ -234,7 +238,7 @@ impl Demo {
         #[cfg(target_os="android")]
         if self.mobile_status()==3 {
             if let Some((origin,_))=self.mobile_login.session.as_ref().and_then(|s|s.tunnel_login()){
-                return format!("TrustTunnel · {}",origin.trim_end_matches('/'));
+                return format!("TrustTunnel · {}", self.vpn_activity(|env,a| { let value=env.call_method(a,"connectedOrigin","()Ljava/lang/String;",&[])?.l()?; let text:String=env.get_string(&jni::objects::JString::from(value))?.into(); Ok(text) }).unwrap_or_else(|_| origin.to_owned()).trim_end_matches('/'));
             }
             return "TrustTunnel".into();
         }
@@ -251,6 +255,20 @@ impl Demo {
     }
 
     fn routes_page(&mut self, ui: &mut Ui) {
+        #[cfg(target_os="android")]
+        if self.android {
+            let p = self.palette;
+            section(ui, p, "Страна");
+            for (id, name, hint) in [("auto","Автоматически","Сервер подписки"),("de","Германия","Вход напрямую"),("nl","Нидерланды","Вход напрямую")] {
+                if radio(ui, p, if id == "auto" { !self.manual } else { self.manual && self.route == id }, name, hint).clicked() {
+                    self.select_mobile_route(id);
+                }
+                divider(ui, p);
+            }
+            section(ui, p, "Протокол");
+            label(ui, "TrustTunnel", 16.0, p.text, true);
+            return;
+        }
         let p = self.palette;
         framed(ui, p, false, 0.0, |ui| {
             section(ui, p, "Режим выбора");
@@ -943,6 +961,21 @@ impl Demo {
     }
 
     fn profiles(&mut self, ui: &mut Ui) {
+        #[cfg(target_os="android")]
+        if self.android {
+            let p = self.palette;
+            for (page, icon, title, caption) in [
+                (Page::Subscription, "card", "Подписка", "Текущий профиль и доступ"),
+                (Page::Devices, "devices", "Мои устройства", "Устройства подписки"),
+                (Page::Settings, "settings", "Настройки", "Подключение и оформление"),
+                (Page::Updates, "download", "Обновления", "Проверить версию Garlic"),
+                (Page::Logs, "logs", "Журнал", "Диагностика и экспорт"),
+            ] {
+                if link(ui, p, icon, title, caption).clicked() { self.navigate(page); }
+                divider(ui, p);
+            }
+            return;
+        }
         let p = self.palette;
         framed(ui, p, false, 0.0, |ui| {
             section(ui, p, "Выбрать профиль");
@@ -1008,7 +1041,7 @@ impl Demo {
     fn updates(&mut self, ui: &mut Ui) {
         #[cfg(target_os="android")]
         {
-            if button(ui,self.palette,"Открыть обновления на GitHub",ButtonKind::Primary).clicked() {
+            if button(ui,self.palette,"Проверить обновления",ButtonKind::Primary).clicked() {
                 if self.vpn_activity(|env,a| env.call_method(a,"openUpdates","()V",&[])?.v()).is_err() {
                     self.notice=Some("Не удалось открыть GitHub.".into());
                 }

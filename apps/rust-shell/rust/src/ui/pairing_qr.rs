@@ -74,7 +74,7 @@ pub(super) fn android_proof(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "Проверьте время на устройстве.")?
         .as_secs()
-        + 120;
+        + 90;
     let mut body = [0; 72];
     body[..32].copy_from_slice(key.verifying_key().as_bytes());
     getrandom::fill(&mut body[32..64]).map_err(|_| "Не удалось создать код.")?;
