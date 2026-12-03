@@ -5,7 +5,7 @@
 
 VPN для Android и Windows на собственных Linux-серверах. Вы выбираете, где клиенты входят в сеть и через какой узел выходят в интернет.
 
-**[Скачать для Windows x64](https://github.com/ifmain/Garlic/releases/download/alpha-0.9.36/Garlic-Alpha-Windows-x64.exe) · [Скачать для Android](https://github.com/ifmain/Garlic/releases/download/alpha-0.9.35/garlic-alpha.apk) · [Сборка из исходников](docs/build.md)**
+**[Скачать для Windows x64](https://github.com/ifmain/Garlic/releases/download/alpha-0.9.37/Garlic-Alpha-Windows-x64.exe) · [Скачать для Android](https://github.com/ifmain/Garlic/releases/download/alpha-0.9.37/garlic-alpha.apk) · [Сборка из исходников](docs/build.md)**
 
 ## ∞ Infinity
 

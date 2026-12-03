@@ -1100,6 +1100,7 @@ impl Demo {
         #[cfg(target_os="android")]
         {
             let palette = self.palette;
+            label(ui, concat!("Установлена версия ", env!("CARGO_PKG_VERSION")), 14.0, palette.muted, false);
             let include = self.vpn_activity(|env, activity| {
                 env.call_method(activity, "includePrereleases", "()Z", &[])?.z()
             }).unwrap_or(true);

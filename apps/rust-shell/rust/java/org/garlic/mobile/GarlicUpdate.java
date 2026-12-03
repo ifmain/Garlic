@@ -26,7 +26,9 @@ final class GarlicUpdate {
         conn.setRequestProperty("User-Agent", "Garlic-Android-Updater");
         return conn;
     }
-    private static volatile long nextCheck;
+    private static final long CHECK_INTERVAL_MS = 3600000;
+    private static final long FOREGROUND_RECHECK_MS = 60000;
+    private static volatile long lastCheck = -CHECK_INTERVAL_MS;
     private static volatile boolean lastChannel;
     private static String dismissed = "";
     private static AlertDialog dialog;
@@ -83,9 +85,15 @@ final class GarlicUpdate {
         return true;
     }
     static void automatic(GarlicActivity activity) {
+        checkIfDue(activity, CHECK_INTERVAL_MS);
+    }
+    static void foreground(GarlicActivity activity) {
+        checkIfDue(activity, FOREGROUND_RECHECK_MS);
+    }
+    private static void checkIfDue(GarlicActivity activity, long interval) {
         boolean channel = activity.includePrereleases();
-        if (showReady(activity, channel, false) || present(activity,channel,false)) return;
-        if (channel != lastChannel || android.os.SystemClock.elapsedRealtime() >= nextCheck)
+        if (showReady(activity, channel, false) || present(activity, channel, false)) return;
+        if (channel != lastChannel || android.os.SystemClock.elapsedRealtime() - lastCheck >= interval)
             start(activity, channel, true);
     }
     static void start(GarlicActivity activity, boolean channel) {
@@ -120,7 +128,8 @@ final class GarlicUpdate {
     }
     private static void start(GarlicActivity activity, boolean includePrereleases, boolean silent) {
         if (!busy.compareAndSet(false, true)) return;
-        lastChannel=includePrereleases; nextCheck=android.os.SystemClock.elapsedRealtime()+3600000L;
+        lastChannel = includePrereleases;
+        lastCheck = android.os.SystemClock.elapsedRealtime();
         if (!silent) Toast.makeText(activity, "Проверяем обновления…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             try {

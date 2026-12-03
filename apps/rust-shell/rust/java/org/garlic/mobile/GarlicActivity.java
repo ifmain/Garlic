@@ -66,6 +66,10 @@ public class GarlicActivity extends NativeActivity {
         bound = bindService(new Intent(this, GarlicVpn.class).setAction(GarlicVpn.CONTROL), connection, BIND_AUTO_CREATE);
         handler.post(poll); handler.postDelayed(updateTick, 1200);
     }
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) GarlicUpdate.foreground(this);
+    }
     @Override protected void onStop() {
         GarlicUpdate.stopped();
         handler.removeCallbacks(updateTick); handler.removeCallbacks(poll);
