@@ -175,6 +175,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
         Ok(Err(error)) => match error.downcast_ref::<garlic_internal_network::DeviceAccessError>() {
             Some(garlic_internal_network::DeviceAccessError::NotAuthorized) => -2,
             Some(garlic_internal_network::DeviceAccessError::InUse) => -3,
+            Some(garlic_internal_network::DeviceAccessError::LimitReached) => -4,
             None => -1,
         },
         _ => -1,

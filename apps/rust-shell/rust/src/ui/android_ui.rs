@@ -131,7 +131,7 @@ impl Demo {
             Ok(Some(text))
         }).ok().flatten()
     }
-    pub(super) fn toggle_mobile(&mut self, takeover: bool) -> bool {
+    pub(super) fn toggle_mobile(&mut self) -> bool {
         let status=self.mobile_status();
         let result=if status>0 {
             self.vpn_activity(|env,a| env.call_method(a,"disconnectTunnel","()V",&[])?.v())
@@ -181,7 +181,7 @@ impl Demo {
             self.vpn_activity(|env,a|{
                 let origin=env.new_string(origin)?;
                 let key=env.new_string(key)?;
-                let mode=env.new_string(if takeover { format!("takeover-{mode}") } else { mode.to_owned() })?;
+                let mode=env.new_string(mode)?;
                 env.call_method(a,"connectTunnel","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
                     &[JValue::Object(&origin),JValue::Object(&key),JValue::Object(&mode)])?.v()
             })

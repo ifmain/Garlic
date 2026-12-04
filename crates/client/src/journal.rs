@@ -58,6 +58,8 @@ pub fn reason(message: &str) -> &'static str {
     let text = message.to_ascii_lowercase();
     for (needle, label) in [
         ("device_not_authorized", "device_not_authorized"),
+        ("device_limit_reached", "device_limit_reached"),
+        ("device_in_use", "device_in_use"),
         ("open_unavailable", "open_unavailable"), ("destination refused", "destination_connect_failed"),
         ("only one usage of each socket address", "proxy_port_in_use"), ("os error 10048", "proxy_port_in_use"),
         ("no authenticated trusttunnel route", "no_eligible_route"), ("under maintenance", "maintenance"),

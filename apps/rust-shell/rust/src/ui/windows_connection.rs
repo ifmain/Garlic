@@ -15,16 +15,14 @@ pub(super) struct Connection {
     pub(super) proxy_only: bool,
     pub(super) failed: bool,
     pub(super) authorization_required: bool,
-    pub(super) device_in_use: bool,
     proxy_port_in_use: bool,
+    failure_reason: Option<String>,
 }
 
 impl Connection {
     pub(super) fn status(&self) -> &'static str {
         if self.authorization_required {
             "Устройство не авторизовано"
-        } else if self.device_in_use {
-            "Подписка используется на другом устройстве"
         } else if self.stopping {
             "Отключение…"
         } else if self.host.is_some() {
@@ -38,7 +36,7 @@ impl Connection {
     pub(super) fn running(&self) -> bool {
         self.child.is_some()
     }
-    pub(super) fn toggle(&mut self, proxy_only: bool, protocol: &str, country: &str, rules: &serde_json::Value, takeover: bool) -> std::io::Result<()> {
+    pub(super) fn toggle(&mut self, proxy_only: bool, protocol: &str, country: &str, rules: &serde_json::Value) -> std::io::Result<()> {
         #[cfg(debug_assertions)]
         if let Some(path)=std::env::var_os("GARLIC_UI_TRACE") {
             if let Ok(mut log)=std::fs::OpenOptions::new().append(true).create(true).open(path) {
@@ -56,7 +54,7 @@ impl Connection {
         let path = std::env::current_exe()?.with_file_name("garlic-internal-network.exe");
         let mut command = Command::new(&path);
         command.env(garlic_client_logic::WINDOWS_LOCAL_PROXY_ENV, "1");
-        command.env("GARLIC_TAKEOVER_DEVICE", if takeover { "1" } else { "0" });
+        command.env_remove("GARLIC_TAKEOVER_DEVICE");
         if let Some(directory) = std::env::var_os("LOCALAPPDATA") {
             use garlic_client_logic::diagnostics;
             command.env(diagnostics::PATH_ENV, std::path::PathBuf::from(directory).join("Garlic Demo").join(diagnostics::FILE))
@@ -108,7 +106,7 @@ impl Connection {
         self.proxy_port_in_use = false;
         self.failed = false;
         self.authorization_required = false;
-        self.device_in_use = false;
+        self.failure_reason = None;
         self.child = Some(child);
         Ok(())
     }
@@ -125,9 +123,17 @@ impl Connection {
                                 self.authorization_required = true;
                                 self.host = None;
                             }
-                            if !self.stopping && event["state"] == "error" && event["code"] == "device_in_use" {
-                                self.device_in_use = true;
-                                self.host = None;
+                            if !self.stopping && event["state"] == "error" {
+                                let message = match event["code"].as_str() {
+                                    Some("device_in_use") => Some("Сервер отклонил сессию устройства. Повторите подключение."),
+                                    Some("device_limit_reached") => Some("Достигнут лимит привязанных устройств подписки."),
+                                    Some("no_eligible_route") => Some("TrustTunnel не нашёл доступный маршрут. Подробности в журнале."),
+                                    Some("wintun" | "permission") => Some("Windows не смогла создать сетевой адаптер."),
+                                    _ => None,
+                                };
+                                if let Some(message) = message {
+                                    self.failure_reason = Some(message.into());
+                                }
                             }
                             if !self.stopping && event["state"] == "ready" {
                                 if event["route"] == "personal-https-reserve" {
@@ -148,10 +154,12 @@ impl Connection {
         let failed = !self.stopping && !status.success();
         self.failed = failed;
         self.stopping = false;
-        (failed && !self.authorization_required && !self.device_in_use).then(|| if self.proxy_port_in_use {
+        (failed && !self.authorization_required).then(|| if self.proxy_port_in_use {
             format!("Локальный прокси не запустился. Адрес {} уже занят.", garlic_client_logic::WINDOWS_LOCAL_PROXY)
+        } else if let Some(reason) = self.failure_reason.take() {
+            reason
         } else {
-            "Не удалось подключиться. Проверьте подписку, доступ к выходу и права на создание сетевого адаптера.".into()
+            "Не удалось подключиться. Подробности в журнале.".into()
         })
     }
 }
@@ -170,7 +178,7 @@ pub(super) fn has_application_routes(proxy_only: bool, rules: &serde_json::Value
     proxy_only && rules.as_object().is_some_and(|rules| rules.values().any(|rule| rule == "vpn"))
 }
 
-pub(super) fn elevate_for_adapter(proxy_only: bool, takeover: bool) -> std::io::Result<bool> {
+pub(super) fn elevate_for_adapter(proxy_only: bool) -> std::io::Result<bool> {
     use std::{os::windows::ffi::OsStrExt, ptr};
     use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
     if unsafe { IsUserAnAdmin() } != 0 {
@@ -183,8 +191,7 @@ pub(super) fn elevate_for_adapter(proxy_only: bool, takeover: bool) -> std::io::
         .collect();
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let mode = if proxy_only { "--connect-proxy" } else { "--connect-system" };
-    let switch = if takeover { " --takeover" } else { "" };
-    let args = wide(&format!("--wait-for-instance {mode}{switch}"));
+    let args = wide(&format!("--wait-for-instance {mode}"));
     let result = unsafe {
         ShellExecuteW(
             ptr::null_mut(),

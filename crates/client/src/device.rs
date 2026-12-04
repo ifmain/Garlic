@@ -41,6 +41,7 @@ pub type InstallationSigner = std::sync::Arc<dyn Fn() -> Result<String, StateErr
 pub enum DeviceAccessError {
     NotAuthorized,
     InUse,
+    LimitReached,
 }
 
 impl std::fmt::Display for DeviceAccessError {
@@ -48,6 +49,7 @@ impl std::fmt::Display for DeviceAccessError {
         f.write_str(match self {
             Self::NotAuthorized => "device_not_authorized",
             Self::InUse => "HTTP 409: device_in_use",
+            Self::LimitReached => "device_limit_reached",
         })
     }
 }
@@ -59,6 +61,7 @@ impl DeviceAccessError {
         match (status, code) {
             (403, "device_not_authorized") | (409, "invalid_device_binding") => Some(Self::NotAuthorized),
             (409, "device_in_use") => Some(Self::InUse),
+            (409, "device_limit_reached") => Some(Self::LimitReached),
             _ => None,
         }
     }
@@ -200,7 +203,7 @@ impl Devices {
         takeover: bool,
         installation_leases: bool,
     ) -> Result<Option<String>, StateError> {
-        let bound = installation_leases || session.token.starts_with("gs_");
+        let bound = installation_leases || session.token.starts_with("gs_") || session.token.starts_with("gp_");
         let suitable = |lease: &Lease| !bound || lease.token.starts_with("gd_");
         // Serialize claim/renew for this issuer only. A timeout on one node
         // must not hold the device cache lock needed by every other route.
@@ -368,7 +371,7 @@ mod tests {
         assert_eq!(classify(403, br#"{"error":"device_not_authorized"}"#), Some(DeviceAccessError::NotAuthorized));
         assert_eq!(classify(409, br#"{"error":{"code":"invalid_device_binding"}}"#), Some(DeviceAccessError::NotAuthorized));
         assert_eq!(classify(409, br#"{"error":"device_in_use"}"#), Some(DeviceAccessError::InUse));
-        assert_eq!(classify(409, br#"{"error":"device_limit_reached"}"#), None);
+        assert_eq!(classify(409, br#"{"error":"device_limit_reached"}"#), Some(DeviceAccessError::LimitReached));
         assert_eq!(classify(403, br#"{"error":"installation_proof_required"}"#), None);
         assert_eq!(classify(503, br#"{"error":"device_not_authorized"}"#), None);
         assert_eq!(classify(403, b"Forbidden"), None);

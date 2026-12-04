@@ -208,16 +208,18 @@ impl Demo {
                 || matches!(self.registry, registry::RegistryView::Failed(DEVICE_SIGN_IN_REQUIRED)));
             #[cfg(not(any(windows, target_os = "android")))]
             let reauthorize = false;
-            #[cfg(windows)]
-            let switch_device = self.connection.device_in_use && !self.connection.running();
-            #[cfg(target_os = "android")]
-            let switch_device = status == -3 && self.mobile_login.session.is_some();
-            #[cfg(not(any(windows, target_os = "android")))]
-            let switch_device = false;
             #[cfg(target_os="android")]
             let title = if reauthorize { "Устройство не авторизовано" } else {
-                match status {1=>"Разрешение Android",2=>"Подключение…",3=>"VPN подключён",4=>"Отключение…",-1=>"Сбой подключения",-3=>"Подписка используется на другом устройстве",_=>"VPN отключён"}
+                match status {1=>"Разрешение Android",2=>"Подключение…",3=>"VPN подключён",4=>"Отключение…",-1|-3|-4=>"Сбой подключения",_=>"VPN отключён"}
             };
+            #[cfg(target_os = "android")]
+            let failure = match status {
+                -3 => Some("Сервер отклонил сессию устройства. Повторите подключение."),
+                -4 => Some("Достигнут лимит привязанных устройств подписки."),
+                _ => None,
+            };
+            #[cfg(not(target_os = "android"))]
+            let failure: Option<&str> = None;
             label(ui, title, if compact { 32.0 } else { 28.0 }, p.text, true);
             #[cfg(target_os = "android")]
             let mobile_action = self.mobile_login.primary_action(status > 0);
@@ -229,8 +231,8 @@ impl Demo {
                 ui,
                 if reauthorize {
                     "Требуется повторный вход в подписку.".into()
-                } else if switch_device {
-                    "При переключении прежнее подключение завершится.".into()
+                } else if let Some(message) = failure {
+                    message.into()
                 } else if restoring {
                     "Восстанавливаем вход…".into()
                 } else if connected {
@@ -262,12 +264,10 @@ impl Demo {
             } else {
                 ui.available_width().min(174.0)
             };
-            let action = if reauthorize { "Войти заново" } else if switch_device {
-                "Переключить на это устройство"
-            } else { action };
+            let action = if reauthorize { "Войти заново" } else { action };
             let response = ui
                 .add_enabled(
-                    reauthorize || switch_device || action_enabled,
+                    reauthorize || action_enabled,
                     Button::new(RichText::new(action).strong().color(p.on_accent))
                         .fill(p.accent)
                         .stroke(Stroke::NONE)
@@ -294,7 +294,7 @@ impl Demo {
                         self.registry = registry::RegistryView::Failed(DEVICE_SIGN_IN_REQUIRED);
                     }
                 } else {
-                    self.command("connect", if switch_device { "takeover" } else { "" }, &[]);
+                    self.command("connect", "", &[]);
                 }
             }
             ui.add_space(14.0);

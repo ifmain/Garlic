@@ -214,7 +214,8 @@ pub fn run_mobile_route(
                     let reason = if let Some(reason) = error.downcast_ref::<crate::DeviceAccessError>() {
                         match reason {
                             crate::DeviceAccessError::NotAuthorized => "устройство не авторизовано",
-                            crate::DeviceAccessError::InUse => "подписка используется на другом устройстве",
+                            crate::DeviceAccessError::InUse => "сервер отклонил сессию устройства",
+                            crate::DeviceAccessError::LimitReached => "достигнут лимит привязанных устройств",
                         }.into()
                     } else if let Some(http) = error.downcast_ref::<reqwest::Error>() {
                         if let Some(code) = http.status() { format!("HTTP {}",code.as_u16()) }
