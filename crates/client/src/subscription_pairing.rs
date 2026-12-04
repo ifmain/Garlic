@@ -1,6 +1,6 @@
 use crate::settings::{self, windows, Settings};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use garlic_relay_data::subscription_pairing::{signing_message, BODY, LIFETIME_SECS, PREFIX};
+use garlic_relay_data::subscription_pairing::{BODY, DOMAIN, LIFETIME_SECS, PREFIX};
 use garlic_state::StateError;
 use ring::{
     rand::{SecureRandom, SystemRandom},
@@ -9,6 +9,16 @@ use ring::{
 use serde_json::{json, Value};
 
 pub(crate) fn generate(settings: &Settings) -> Result<Value, StateError> {
+    signed_device(settings, PREFIX, DOMAIN)
+}
+
+pub(crate) fn lease_proof(settings: &Settings) -> Result<String, StateError> {
+    let proof = signed_device(settings, "garlic:lease:v1:", b"Garlic subscription lease v1\0")?;
+    Ok(format!("{}~{}", proof["code"].as_str().ok_or("missing device proof")?,
+               proof["name"].as_str().ok_or("missing device name")?))
+}
+
+fn signed_device(settings: &Settings, prefix: &str, domain: &[u8]) -> Result<Value, StateError> {
     let rng = SystemRandom::new();
     let protected = garlic_state::edit_or_create(
         &settings.side("installation-key.json"),
@@ -36,8 +46,8 @@ pub(crate) fn generate(settings: &Settings) -> Result<Value, StateError> {
     digest.update(name.as_bytes());
     body[48..64].copy_from_slice(&digest.finish().as_ref()[..16]);
     body[64..].copy_from_slice(&expires.to_be_bytes());
-    let signature = key.sign(&signing_message(&body));
+    let signature = key.sign(&[domain, body.as_slice()].concat());
     let bytes = [body.as_slice(), signature.as_ref()].concat();
     let id: String = key.public_key().as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    Ok(json!({"name":name,"id":id,"code":format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)), "expires_at":expires}))
+    Ok(json!({"name":name,"id":id,"code":format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes)), "expires_at":expires}))
 }

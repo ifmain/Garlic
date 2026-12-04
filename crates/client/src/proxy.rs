@@ -237,8 +237,9 @@ impl Proxy {
                     crate::wire::ClientProtocol::Module(module),
             _ => crate::wire::ClientProtocol::negotiate(&info)?,
         };
-        let mut device = if info["device_leases"] == true {
-            self.devices.claim(&endpoint.url, session, false)?
+        let bound = info["installation_leases"] == true;
+        let mut device = if info["device_leases"] == true || bound || session.token.starts_with("gs_") {
+            self.devices.claim_for_route(&endpoint.url, session, false, bound)?
         } else {
             None
         };
@@ -275,7 +276,7 @@ impl Proxy {
                 // The authority refused the proof before allocating a stream.
                 // Claim normally so another device still requires an explicit takeover.
                 self.devices.forget_rejected(&endpoint.url, device.as_deref().unwrap());
-                device = self.devices.claim(&endpoint.url, session, false)?;
+                device = self.devices.claim_for_route(&endpoint.url, session, false, bound)?;
                 open_with(device.as_deref())?
             }
             result => result?,
@@ -728,7 +729,7 @@ pub(crate) fn serve_inner(
     stop: Arc<AtomicBool>,
     ready: Option<std::sync::mpsc::SyncSender<SocketAddr>>,
     tunnel_ready: Option<Arc<AtomicBool>>,
-    selected_session: Option<(crate::settings::SavedSession, Option<Arc<Traffic>>)>,
+    selected_session: Option<(crate::settings::SavedSession, Arc<Traffic>, Option<crate::device::InstallationSigner>)>,
 ) -> Result<(), StateError> {
     if !address.ip().is_loopback() {
         return Err("this client proxy accepts a loopback bind address".into());
@@ -743,8 +744,9 @@ pub(crate) fn serve_inner(
     }) {
         return Err("invalid relay exit ID".into());
     }
-    let traffic = selected_session.as_ref().and_then(|(_, traffic)| traffic.clone()).unwrap_or_default();
-    let selected_session = selected_session.map(|(session, _)| session);
+    let traffic = selected_session.as_ref().map(|(_, traffic, _)| traffic.clone()).unwrap_or_default();
+    let signer = selected_session.as_ref().and_then(|(_, _, signer)| signer.clone());
+    let selected_session = selected_session.map(|(session, _, _)| session);
     let sessions = if selected_session.is_none() { Some(route_sessions(settings)?) } else { None };
     let mut endpoints = vec![];
     for (kind, urls) in [
@@ -783,7 +785,7 @@ pub(crate) fn serve_inner(
     }
     let listener = TcpListener::bind(address)?;
     listener.set_nonblocking(true)?;
-    let devices = Devices::new(api.clone(), settings)?;
+    let devices = Devices::with_signer(api.clone(), settings, signer)?;
     let proxy = Arc::new(Proxy {
         #[cfg(feature = "alpha")]
         legacy_extensions: selected_session.is_none(),

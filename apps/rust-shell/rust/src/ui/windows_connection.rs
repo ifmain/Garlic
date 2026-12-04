@@ -13,6 +13,7 @@ pub(super) struct Connection {
     pub(super) protocol: String,
     stopping: bool,
     pub(super) proxy_only: bool,
+    pub(super) failed: bool,
     proxy_port_in_use: bool,
 }
 
@@ -98,6 +99,7 @@ impl Connection {
         self.updates = Some(recv);
         self.proxy_only = proxy_only;
         self.proxy_port_in_use = false;
+        self.failed = false;
         self.child = Some(child);
         Ok(())
     }
@@ -127,6 +129,7 @@ impl Connection {
         self.host = None;
         self.updates = None;
         let failed = !self.stopping && !status.success();
+        self.failed = failed;
         self.stopping = false;
         failed.then(|| if self.proxy_port_in_use {
             format!("Локальный прокси не запустился. Адрес {} уже занят.", garlic_client_logic::WINDOWS_LOCAL_PROXY)

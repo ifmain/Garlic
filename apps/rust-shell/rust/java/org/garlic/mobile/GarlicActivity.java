@@ -29,6 +29,7 @@ public class GarlicActivity extends NativeActivity {
     private byte[] reserveBytes;
     private String[] pending;
     private volatile int phase;
+    private volatile int updateProxyPort;
     private volatile String actualOrigin = "";
     private android.os.Messenger service;
     private boolean bound, starting;
@@ -36,6 +37,7 @@ public class GarlicActivity extends NativeActivity {
     private final android.os.Messenger replies = new android.os.Messenger(new android.os.Handler(android.os.Looper.getMainLooper(), msg -> {
         if (msg.arg1 != 0 || !starting) {
             phase = msg.arg1;
+            updateProxyPort = msg.getData().getInt("updateProxyPort");
             starting = false;
             String value = msg.getData().getString("route");
             if (value != null) actualOrigin = value;
@@ -56,7 +58,7 @@ public class GarlicActivity extends NativeActivity {
             service = new android.os.Messenger(binder);
             command(GarlicVpn.QUERY);
         }
-        public void onServiceDisconnected(android.content.ComponentName name) { service = null; phase = -1; starting = false; }
+        public void onServiceDisconnected(android.content.ComponentName name) { service = null; phase = -1; updateProxyPort = 0; starting = false; }
     };
     private final Runnable updateTick = new Runnable() {
         public void run() { GarlicUpdate.automatic(GarlicActivity.this); handler.postDelayed(this, 60000); }
@@ -73,6 +75,7 @@ public class GarlicActivity extends NativeActivity {
         super.onStop();
     }
     public String connectedOrigin() { return actualOrigin; }
+    int updateProxyPort() { return phase == 3 ? updateProxyPort : 0; }
     public void connectTunnel(String origin, String key, String mode) {
         runOnUiThread(() -> {
             if (phase != 0 && phase != -1) return;

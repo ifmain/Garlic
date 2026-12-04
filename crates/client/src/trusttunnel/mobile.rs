@@ -59,13 +59,14 @@ pub fn run_routed_with_events(
     maintenance: &[String],
     event: &(dyn Fn(&str) + Sync),
 ) -> Result<(), StateError> {
-    run_mobile_route(fd, origin, key, pem, device, stop, ready, reserve, ingress, false, maintenance, event)
+    run_mobile_route(fd, origin, key, pem, device, stop, ready, reserve, ingress, false, maintenance, event, None)
 }
 
 pub fn run_mobile_route(
     fd: i32, origin: &str, key: &str, pem: &[u8], device: &str,
     stop: &AtomicBool, ready: &AtomicBool, reserve: Option<AndroidHttpsReserve>,
     ingress: bool, reserve_only: bool, maintenance: &[String], event: &(dyn Fn(&str) + Sync),
+    signer: Option<crate::device::InstallationSigner>,
 ) -> Result<(), StateError> {
     let ordinary_origin = crate::settings::origin(origin)?;
     if !reserve_only && !crate::maintenance::origin_available(&ordinary_origin, maintenance) {
@@ -119,9 +120,26 @@ pub fn run_mobile_route(
         let mut started = std::time::Instant::now();
         let ordinary = async {
             event(stage);
+            let bound = if key.starts_with("gs_") {
+                true
+            } else if signer.is_some() {
+                let info = client.get(url.join("/v1/auth/info")?).bearer_auth(key)
+                    .send().await?.error_for_status()?.json::<Value>().await?;
+                info["installation_leases"] == true
+            } else {
+                false
+            };
+            let mut request = json!({"device_id":device,"takeover":false});
+            if bound {
+                let signer = signer.as_ref().ok_or("the device signing key is unavailable")?;
+                request["installation_proof"] = json!(signer()?);
+            }
             let lease=client.post(url.join("/v1/auth/device/claim")?).bearer_auth(key)
-                .json(&json!({"device_id":device,"takeover":false})).send().await?.error_for_status()?.json::<Value>().await?;
+                .json(&request).send().await?.error_for_status()?.json::<Value>().await?;
             let token=lease["token"].as_str().ok_or("invalid device lease")?.to_owned();
+            if bound && !token.starts_with("gd_") {
+                return Err("the server did not issue an installation-bound lease".into());
+            }
             claimed = Some(token.clone());
             crate::journal::phase(stage_code, started, &Ok(()));
             event(&format!("Авторизация подтверждена за {} мс", started.elapsed().as_millis()));
@@ -196,6 +214,7 @@ pub fn run_mobile_route(
         if stop.load(Ordering::Acquire){return Ok(())}
         let listener=TcpListener::bind(("127.0.0.1",0)).await?;
         let proxy=listener.local_addr()?;
+        crate::tunnel::android_meter::set_update_proxy_port(proxy.port());
         crate::journal::connection("proxy_ready",json!({"address":proxy,"capacity":128}));
         // Device creation owns a synchronous runtime and runs outside this Tokio executor.
         let tunnel=tokio::task::spawn_blocking(move ||crate::tunnel::android(fd,proxy)).await??;
@@ -234,6 +253,7 @@ pub fn run_mobile_route(
             }
         }
         ready.store(false,Ordering::Release);
+        crate::tunnel::android_meter::set_update_proxy_port(0);
         server.abort();
         tunnel.shutdown()?;
         if !stop.load(Ordering::Acquire){return Err("TrustTunnel session ended".into())}

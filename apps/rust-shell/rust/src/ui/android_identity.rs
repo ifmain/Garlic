@@ -1,5 +1,5 @@
 use ed25519_dalek::{Signer, SigningKey};
-use garlic_internal_network::{AndroidReserveSigner, SignedReserveProof};
+use garlic_internal_network::{AndroidReserveSigner, InstallationSigner, SignedReserveProof};
 use jni::{
     JNIEnv, JavaVM,
     objects::{JByteArray, JObject, JValue},
@@ -35,6 +35,11 @@ fn readable_model(name: &str) -> bool {
 }
 
 pub(super) fn model_name(app: &AndroidApp) -> String {
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.ok();
+    model_name_with_vm(vm.as_ref())
+}
+
+fn model_name_with_vm(vm: Option<&JavaVM>) -> String {
     let marketing = [
         c"ro.product.marketname",
         c"ro.product.vendor.marketname",
@@ -45,8 +50,7 @@ pub(super) fn model_name(app: &AndroidApp) -> String {
         return name;
     }
     let build = (|| {
-        let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.ok()?;
-        let mut env = vm.attach_current_thread().ok()?;
+        let mut env = vm?.attach_current_thread().ok()?;
         let result = env.with_local_frame(4, |env| -> jni::errors::Result<(String, String)> {
             let field = |env: &mut JNIEnv, id| -> jni::errors::Result<String> {
                 let obj = env.get_static_field("android/os/Build", id, "Ljava/lang/String;")?.l()?;
@@ -72,6 +76,36 @@ pub(super) fn model_name(app: &AndroidApp) -> String {
 
 pub(super) fn signing_key(app: &AndroidApp) -> Result<SigningKey, &'static str> {
     signing_key_from_seed(derive(app, INSTALLATION_SIGNING_LABEL)?)
+}
+
+pub(super) fn app_proof(app: &AndroidApp, prefix: &str, domain: &[u8]) -> Result<(String, u64), &'static str> {
+    signed_device(&signing_key(app)?, &model_name(app), prefix, domain)
+}
+
+pub(super) fn signed_device(key: &SigningKey, name: &str, prefix: &str, domain: &[u8]) -> Result<(String, u64), &'static str> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use sha2::{Digest, Sha256};
+    let expires_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "Проверьте время на устройстве.")?.as_secs() + 90;
+    let mut body = [0; 72];
+    body[..32].copy_from_slice(key.verifying_key().as_bytes());
+    getrandom::fill(&mut body[32..64]).map_err(|_| "Не удалось создать код.")?;
+    let digest = Sha256::new().chain_update(b"Garlic device name v1\0").chain_update(&body[..48])
+        .chain_update(name.as_bytes()).finalize();
+    body[48..64].copy_from_slice(&digest[..16]);
+    body[64..].copy_from_slice(&expires_at.to_be_bytes());
+    let signature = key.sign(&[domain, &body].concat());
+    let encoded = URL_SAFE_NO_PAD.encode([body.as_slice(), &signature.to_bytes()].concat());
+    Ok((format!("{prefix}{encoded}"), expires_at))
+}
+
+pub(crate) fn lease_signer(vm: JavaVM) -> InstallationSigner {
+    std::sync::Arc::new(move || {
+        let key = signing_key_from_seed(derive_with_vm(&vm, INSTALLATION_SIGNING_LABEL, true)?)?;
+        let name = model_name_with_vm(Some(&vm));
+        let (proof, _) = signed_device(&key, &name, "garlic:lease:v1:", b"Garlic subscription lease v1\0")?;
+        Ok(format!("{proof}~{name}"))
+    })
 }
 
 fn signing_key_from_seed(seed: Zeroizing<Vec<u8>>) -> Result<SigningKey, &'static str> {

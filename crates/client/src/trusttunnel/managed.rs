@@ -32,7 +32,8 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
                 .filter(|s| !s.token.is_empty() && s.expires_at > crate::settings::time())
                 .ok_or("missing or expired TrustTunnel session")?;
             let started = std::time::Instant::now();
-            let lease = devices.claim(origin, session, false);
+            let lease = api.call(origin, reqwest::Method::GET, "/v1/auth/info", Some(&session.token), None, None)
+                .and_then(|info| devices.claim_for_route(origin, session, false, info["installation_leases"] == true));
             crate::journal::phase("device_access", started, &lease);
             let lease = lease?;
             let url = url::Url::parse(origin)?;

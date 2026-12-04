@@ -432,10 +432,8 @@ impl Access {
                 match call("/v1/subscription/pair/approve",Some(serde_json::json!({"code":code,"name":model}))) {
                     Ok(_) => (),
                     Err(error) => {
-                        let mut sub: Subscription = serde_json::from_value(live).map_err(|_| "Не удалось прочитать подписку.")?;
-                        sub.enrollment_error = Some(error.into());
-                        if sub.manage_servers { sub.management_origin = Some(self.origin.to_string()); }
-                        return Ok(sub);
+                        if let Some(cloud) = &cloud { let _ = cloud.forget(); }
+                        return Err(error);
                     }
                 }
                 let mut updated=Vec::new();

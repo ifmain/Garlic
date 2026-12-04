@@ -55,7 +55,7 @@ impl Demo {
                 Page::Apps => "Доступ внешних приложений к Garlic",
                 Page::Engines => "Ядро запускается при подключении по соответствующему маршруту",
                 Page::Logs => "События текущего сеанса",
-                Page::Profile => "Профили и вход в подписку",
+                Page::Profile => "Аккаунт и подписка",
                 Page::Appearance => "Тема приложения",
                 Page::Updates => "",
                 Page::Split => "Маршруты для отдельных приложений",
@@ -148,12 +148,13 @@ impl Demo {
         );
         ui.add_space(12.0);
         ui.columns(2, |cols| {
-            framed(&mut cols[0], p, false, 277.0, |ui| {
-                self.connection_status(ui, false)
-            });
+            let top = cols[1].cursor().top();
             self.route_summary(&mut cols[1], false);
             cols[1].add_space(6.0);
             framed(&mut cols[1], p, false, 0.0, |ui| self.scope_selector(ui));
+            let right_height = cols[1].min_rect().bottom() - top;
+            let inner = (right_height - p.frame(false).total_margin().sum().y).max(0.0);
+            framed(&mut cols[0], p, false, inner, |ui| self.connection_status(ui, false));
         });
         ui.add_space(6.0);
         ui.columns(2, |cols| {
@@ -296,7 +297,10 @@ impl Demo {
             let text = RichText::new(&heading)
                 .font(FontId::new(18.0, FontFamily::Name("heading".into())))
                 .color(p.text);
-            ui.add(Label::new(text).truncate()).on_hover_text(heading);
+            if ui.add(Label::new(text).truncate().sense(Sense::click()))
+                .on_hover_text(format!("{heading} · Настроить маршруты")).clicked() {
+                self.navigate(Page::Routes);
+            }
             ui.add_space(6.0);
             let mode_button = |ui: &mut Ui, title: &str, active: bool| {
                 let fill = if active { p.accent } else { p.page };
@@ -379,6 +383,15 @@ impl Demo {
                     if self.config.as_ref().is_some_and(|d| std::fs::create_dir_all(d).and_then(|_| std::fs::write(d.join("route-protocol"), id)).is_ok()) {
                         self.route_protocol = id.into();
                     } else { self.notice = Some("Не удалось сохранить протокол.".into()); }
+                }
+            }
+            if let registry::RegistryView::Ready(sub) = &self.registry {
+                if let Some(quota) = sub.premium_gb {
+                    ui.add_space(8.0);
+                    framed(ui, p, true, 0.0, |ui| {
+                        section(ui, p, "★ Белый список");
+                        label(ui, format!("В разработке · лимит {quota} ГБ"), 14.0, p.muted, false);
+                    });
                 }
             }
             #[cfg(windows)]
@@ -637,7 +650,16 @@ impl Demo {
 
     fn apps(&mut self, ui: &mut Ui) {
         let p = self.palette;
-        let app_count = self.state["apps"].as_object().map_or(0, |apps| apps.len());
+        let mut permissions = self.state["apps"].as_object().cloned().unwrap_or_default();
+        if let Some(rules) = self.state["rules"].as_object() {
+            for (path, policy) in rules {
+                if policy == "vpn" {
+                    let entry = permissions.entry(path.clone()).or_insert_with(|| Value::from("vpn"));
+                    if *entry == "lan" { *entry = Value::from("both"); }
+                }
+            }
+        }
+        let app_count = permissions.len();
         let visible_rows = app_count.clamp(2, 4);
         pair(
             ui,
@@ -650,10 +672,14 @@ impl Demo {
                     ui,
                     p,
                     "app-name",
-                    "Название приложения",
-                    "Имя внешнего приложения",
+                    if cfg!(windows) { "Путь к EXE" } else { "Название приложения" },
+                    if cfg!(windows) { "Полный путь к приложению" } else { "Имя внешнего приложения" },
                     &mut app.app_name,
                 );
+                #[cfg(windows)]
+                if button(ui, p, "Выбрать EXE…", ButtonKind::Secondary).clicked() {
+                    if let Some(path) = super::tray::choose_exe() { app.app_name = path; }
+                }
                 select(
                     ui,
                     p,
@@ -672,14 +698,24 @@ impl Demo {
                 {
                     let name = app.app_name.clone();
                     let permission = app.app_permission.clone();
-                    if app.command("app-grant", &name, &[("permission", &permission)]) {
+                    #[cfg(windows)]
+                    let success = match permission.as_str() {
+                        "vpn" | "both" => app.command("rule", &name, &[("policy", "vpn")])
+                            && if permission == "both" { app.command("app-grant", &name, &[("permission", "lan")]) }
+                               else if app.state["apps"].get(&name).is_some() { app.command("app-revoke", &name, &[]) }
+                               else { true },
+                        _ => app.command("app-grant", &name, &[("permission", "lan")])
+                            && (app.state["rules"].get(&name).is_none() || app.command("remove-rule", &name, &[])),
+                    };
+                    #[cfg(not(windows))]
+                    let success = app.command("app-grant", &name, &[("permission", &permission)]);
+                    if success {
                         app.app_name.clear();
                     }
                 }
             },
             |app, ui| {
                 section(ui, p, "Разрешённые приложения");
-                let permissions = app.state["apps"].clone();
                 if app_count == 0 {
                     label(ui, "Пока приложений нет", 14.0, p.muted, false);
                     return;
@@ -688,9 +724,7 @@ impl Demo {
                     .id_salt("permitted")
                     .max_height(260.0)
                     .show(ui, |ui| {
-                        for (index, (name, value)) in
-                            permissions.as_object().unwrap().iter().enumerate()
-                        {
+                        for (index, (name, value)) in permissions.iter().enumerate() {
                             if index != 0 {
                                 divider(ui, p);
                             }
@@ -698,15 +732,24 @@ impl Demo {
                                 ui,
                                 p,
                                 Some("apps"),
-                                name,
+                                name.rsplit(['\\', '/']).next().unwrap_or(name),
                                 option(PERMISSIONS, s(value)),
                                 |ui| {
                                     if button(ui, p, "Отозвать", ButtonKind::Secondary).clicked()
                                     {
-                                        app.command("app-revoke", name, &[]);
+                                        if app.state["rules"].get(name).is_some() {
+                                            app.command("remove-rule", name, &[]);
+                                        }
+                                        if app.state["apps"].get(name).is_some() {
+                                            app.command("app-revoke", name, &[]);
+                                        }
                                     }
                                 },
                             );
+                            if name.contains(['\\', '/']) {
+                                ui.add(Label::new(RichText::new(name).small().color(p.muted)).truncate())
+                                    .on_hover_text(name);
+                            }
                         }
                     });
             },
@@ -729,16 +772,28 @@ impl Demo {
                 }
                 detail_row(ui, p, Some("bolt"), name, desc, |ui| {
                     #[cfg(windows)]
-                    let active = self.connection.host.is_some() && matches!(
+                    let selected = matches!(
                         (key, self.connection.protocol.as_str()),
-                        ("garlic", "Garlic") | ("trust", "TrustTunnel")
+                        ("garlic", "Garlic") | ("trust", "TrustTunnel") | ("dev", "Dev Connection" | "Резерв HTTPS")
                     );
+                    #[cfg(windows)]
+                    let active = selected && self.connection.host.is_some();
                     #[cfg(not(windows))]
                     let active = self.flag("connected") && self.text("engine") == key;
-                    let status = if active { "Работает" } else if key == "dev" {
-                        "Не подключён"
-                    } else { "Ожидает маршрута" };
-                    badge(ui, p, status);
+                    #[cfg(target_os = "android")]
+                    let failed = self.mobile_status() == -1 && self.route_protocol == key;
+                    #[cfg(windows)]
+                    let failed = selected && self.connection.failed;
+                    #[cfg(not(any(windows, target_os = "android")))]
+                    let failed = false;
+                    let (status, dot) = if active { ("Работает", Color32::from_rgb(39, 139, 94)) }
+                        else if failed { ("Ошибка", Color32::from_rgb(193, 65, 62)) }
+                        else { ("Не подключён", p.muted) };
+                    ui.horizontal(|ui| {
+                        let (mark, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                        ui.painter().circle_filled(mark.center(), 4.0, dot);
+                        label(ui, status, 13.0, p.text, false);
+                    });
                 });
             }
         });
@@ -1041,7 +1096,7 @@ impl Demo {
         if self.android {
             let p = self.palette;
             for (page, icon, title, caption) in [
-                (Page::Subscription, "card", "Подписка", "Текущий профиль и доступ"),
+                (Page::Subscription, "card", "Подписка", "Текущая подписка и доступ"),
                 (Page::Devices, "devices", "Мои устройства", "Устройства подписки"),
                 (Page::Settings, "gear", "Настройки", "Подключение и оформление"),
                 (Page::Updates, "update", "Обновления", "Проверить версию Garlic"),
@@ -1054,23 +1109,7 @@ impl Demo {
         }
         let p = self.palette;
         framed(ui, p, false, 0.0, |ui| {
-            section(ui, p, "Выбрать профиль");
-            for (i, (id, title, desc)) in [
-                ("personal", "Личный", "Garlic и External Connection"),
-                ("work", "Рабочий", "Garlic"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if i != 0 {
-                    divider(ui, p);
-                }
-                let active = !self.flag("signedOut") && self.text("profile") == id;
-                if radio(ui, p, active, title, desc).clicked() && !active {
-                    self.manual = false;
-                    self.command("profile", id, &[]);
-                }
-            }
+            section(ui, p, self.profile());
             if !self.flag("signedOut") {
                 divider(ui, p);
                 if link(ui, p, "exit", "Выйти из профиля", "").clicked() {

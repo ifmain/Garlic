@@ -19,6 +19,7 @@ public class GarlicVpn extends VpnService {
         if (message.replyTo != null) {
             android.os.Message reply = android.os.Message.obtain(null, QUERY, status(), 0);
             reply.getData().putString("route", route);
+            reply.getData().putInt("updateProxyPort", updateProxyPort());
             try { message.replyTo.send(reply); } catch (android.os.RemoteException ignored) { }
         }
         return true;
@@ -30,6 +31,7 @@ public class GarlicVpn extends VpnService {
     private static native void reset();
     private static native void halt();
     private static native boolean ready();
+    private static native int updateProxyPort();
     private native boolean runTunnel(int fd, String origin, String key, String device, String directory, String mode);
     private boolean stopping;
     static int status() {return phase == 2 && ready() ? 3 : phase;}

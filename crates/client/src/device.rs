@@ -32,7 +32,11 @@ pub struct Devices {
     path: PathBuf,
     origins: PathBuf,
     state: Mutex<State>,
+    signer: Option<InstallationSigner>,
 }
+
+pub type InstallationSigner = std::sync::Arc<dyn Fn() -> Result<String, StateError> + Send + Sync>;
+
 impl Devices {
     #[cfg(target_os="android")]
     pub(crate) fn seed_installation(settings: &Settings, device_id: Uuid) -> Result<(), StateError> {
@@ -41,6 +45,15 @@ impl Devices {
             |lease| if lease.device_id == device_id { Ok(()) } else { Err("installation identity changed".into()) })
     }
     pub fn new(api: Api, settings: &Settings) -> Result<Self, StateError> {
+        Self::with_signer(api, settings, None)
+    }
+
+    pub(crate) fn with_signer(api: Api, settings: &Settings, signer: Option<InstallationSigner>) -> Result<Self, StateError> {
+        #[cfg(windows)]
+        let signer = signer.or_else(|| {
+            let settings = settings.clone();
+            Some(std::sync::Arc::new(move || crate::subscription_pairing::lease_proof(&settings)))
+        });
         let path = settings.side("device.json");
         let saved = files::edit_or_create(
             &path,
@@ -86,6 +99,7 @@ impl Devices {
             api,
             path,
             origins,
+            signer,
             state: Mutex::new(State {
                 claims: BTreeMap::new(),
                 inherited: saved,
@@ -143,6 +157,18 @@ impl Devices {
         session: &SavedSession,
         takeover: bool,
     ) -> Result<Option<String>, StateError> {
+        self.claim_for_route(url, session, takeover, false)
+    }
+
+    pub(crate) fn claim_for_route(
+        &self,
+        url: &str,
+        session: &SavedSession,
+        takeover: bool,
+        installation_leases: bool,
+    ) -> Result<Option<String>, StateError> {
+        let bound = installation_leases || session.token.starts_with("gs_");
+        let suitable = |lease: &Lease| !bound || lease.token.starts_with("gd_");
         // Serialize claim/renew for this issuer only. A timeout on one node
         // must not hold the device cache lock needed by every other route.
         let gate = self.state.lock().unwrap().claims.entry(url.to_owned()).or_default().clone();
@@ -150,6 +176,7 @@ impl Devices {
         let s = self.state.lock().unwrap();
         if let Some(e) = s.entries.get(url).filter(|e| {
             !takeover && e.session.token == session.token && e.lease.expires_at > time() + 10
+                && suitable(&e.lease)
         }) {
             return Ok(Some(e.lease.token.clone()));
         }
@@ -159,7 +186,7 @@ impl Devices {
             s.inherited_origin.as_deref() == Some(url)
                 && known.is_none_or(|old| old.token != lease.token)
         });
-        let candidates: Vec<_> = known.into_iter().chain(inherited).cloned().collect();
+        let candidates: Vec<_> = known.into_iter().chain(inherited).filter(|lease| suitable(lease)).cloned().collect();
         let device_id = s.inherited.device_id;
         drop(s);
         let mut renewed = None;
@@ -177,14 +204,22 @@ impl Devices {
         let lease = if let Some(lease) = renewed {
             lease
         } else {
+            let mut request = json!({"device_id":device_id,"takeover":takeover});
+            if bound {
+                let signer = self.signer.as_ref().ok_or("the device signing key is unavailable")?;
+                request["installation_proof"] = json!(signer()?);
+            }
             let value = self.api.call(
                 url,
                 Method::POST,
                 "/v1/auth/device/claim",
                 Some(&session.token),
                 None,
-                Some(&json!({"device_id":device_id,"takeover":takeover})),
+                Some(&request),
             )?;
+            if bound && !value["token"].as_str().is_some_and(|token| token.starts_with("gd_")) {
+                return Err("the server did not issue an installation-bound lease".into());
+            }
             serde_json::from_value::<Lease>(value)?
         };
         // Stock coordinators use this tuple for accounts exempt from device leases.

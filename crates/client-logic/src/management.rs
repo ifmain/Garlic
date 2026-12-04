@@ -32,6 +32,10 @@ pub enum InfraOperation {
     AccountIssueKey { username: String },
     AccountEnabled { username: String, enabled: bool },
     AccountSubscription { username: String, subscription: String },
+    SubscriptionPremium { id: String, quota_gb: u32 },
+    SubscriptionKey { id: String },
+    SubscriptionEnabled { id: String, enabled: bool },
+    SubscriptionExpiry { id: String, expires: String },
 }
 
 impl InfraOperation {
@@ -52,12 +56,22 @@ impl InfraOperation {
                 Some(("/v1/auth/users", json!({"action":"issue_key","username":username}))),
             Self::AccountSubscription { username, subscription } =>
                 Some(("/v1/auth/users", json!({"action":"subscription","username":username,"subscription":subscription}))),
+            Self::SubscriptionPremium { id, quota_gb } =>
+                Some(("/v1/auth/users", json!({"action":"premium","username":id,"subscription":quota_gb.to_string()}))),
+            Self::SubscriptionKey { id } =>
+                Some(("/v1/auth/users", json!({"action":"group_key","username":id}))),
+            Self::SubscriptionEnabled { id, enabled } =>
+                Some(("/v1/auth/users", json!({"action":if *enabled {"group_enable"} else {"group_disable"},"username":id}))),
+            Self::SubscriptionExpiry { id, expires } =>
+                Some(("/v1/auth/users", json!({"action":"group_expiry","username":id,"subscription":expires}))),
         }
     }
 
     pub fn reads_accounts(&self) -> bool {
         matches!(self, Self::Accounts | Self::AccountCreate { .. } | Self::AccountRemove { .. }
-            | Self::AccountIssueKey { .. } | Self::AccountEnabled { .. } | Self::AccountSubscription { .. })
+            | Self::AccountIssueKey { .. } | Self::AccountEnabled { .. } | Self::AccountSubscription { .. }
+            | Self::SubscriptionPremium { .. } | Self::SubscriptionKey { .. } | Self::SubscriptionEnabled { .. }
+            | Self::SubscriptionExpiry { .. })
     }
 }
 

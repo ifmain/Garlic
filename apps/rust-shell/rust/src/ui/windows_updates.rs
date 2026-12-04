@@ -81,14 +81,27 @@ fn select(releases: Vec<Release>, previews: bool) -> Option<Candidate> {
 }
 
 type Result<T> = std::result::Result<T, String>;
-fn http() -> Result<Client> {
-    Client::builder()
+fn http(proxy: bool, download: bool) -> Result<Client> {
+    let mut builder = Client::builder()
         .https_only(true)
+        .no_proxy()
         .user_agent("Garlic-Windows-Updater")
-        .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| e.to_string())
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(if download { 180 } else { 10 }));
+    if proxy {
+        builder = builder.proxy(reqwest::Proxy::https("http://127.0.0.1:10888").map_err(|e| e.to_string())?);
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+fn get(url: &str, proxy_available: bool, download: bool) -> Result<reqwest::blocking::Response> {
+    let request = |proxy| {
+        http(proxy, download)?.get(url).send().and_then(|r| r.error_for_status()).map_err(|e| e.to_string())
+    };
+    if proxy_available {
+        return request(true).or_else(|_| request(false));
+    }
+    request(false).map_err(|error| format!("GitHub недоступен. Подключите Garlic и повторите проверку. {error}"))
 }
 enum View {
     Idle,
@@ -115,14 +128,11 @@ pub(super) struct Updater {
     directory: Option<PathBuf>,
     last: Option<std::time::Instant>,
     later: bool,
+    proxy_available: bool,
     pub(super) restart: Option<(PathBuf, Option<bool>)>,
 }
-fn check(previews: bool) -> Result<View> {
-    let resp = http()?
-        .get(INDEX)
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?;
+fn check(previews: bool, proxy_available: bool) -> Result<View> {
+    let resp = get(INDEX, proxy_available, false)?;
     let mut raw = Vec::new();
     resp.take((4 << 20) + 1)
         .read_to_end(&mut raw)
@@ -133,22 +143,18 @@ fn check(previews: bool) -> Result<View> {
     let rows = serde_json::from_slice(&raw).map_err(|_| "Неверный формат каталога релизов")?;
     Ok(select(rows, previews).map_or(View::Current, View::Offer))
 }
-fn download(c: Candidate, folder: PathBuf, progress: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Result<View> {
+fn download(c: Candidate, folder: PathBuf, progress: std::sync::Arc<std::sync::atomic::AtomicU64>, proxy_available: bool) -> Result<View> {
     let url = format!(
         "https://github.com/ifmain/Garlic/releases/download/{}/{}",
         c.tag, c.asset.name
     );
-    let response = http()?
-        .get(&url)
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?;
+    let response = get(&url, proxy_available, true)?;
     let version = c.tag.trim_start_matches("alpha-").to_owned();
     let important = c.important;
     let sig_url = format!("{url}.sig");
     let View::Saved(path) = save_with_progress(c, &folder, response, |n| progress.store(n, std::sync::atomic::Ordering::Relaxed))? else { unreachable!() };
     let mut sig = Vec::new();
-    http()?.get(sig_url).send().and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?
+    get(&sig_url, proxy_available, false)?
         .take(8193).read_to_end(&mut sig).map_err(|e| e.to_string())?;
     if sig.is_empty() || sig.len() > 8192 { return Err("Не удалось проверить установщик.".into()); }
     Ok(View::Ready(path, sig, version, important))
@@ -241,7 +247,9 @@ impl Updater {
             ctx.request_repaint();
         });
     }
-    pub(super) fn tick(&mut self, ctx: &Context, previews: bool, dir: Option<&Path>) {
+    pub(super) fn tick(&mut self, ctx: &Context, previews: bool, dir: Option<&Path>, proxy_available: bool) {
+        if self.proxy_available != proxy_available { self.last = None; }
+        self.proxy_available = proxy_available;
         if self.channel != Some(previews) && self.pending.is_none() {
             self.channel = Some(previews); self.last = None; self.view = View::Idle; self.later = false;
         }
@@ -256,7 +264,7 @@ impl Updater {
         if matches!(self.view,View::Ready(..)|View::Offer(_)|View::Installed(..)) && self.last.is_some(){ return; }
         let interval = Duration::from_secs(3600);
         if !matches!(self.view, View::Installed(..)) && self.last.is_none_or(|t| t.elapsed() >= interval) {
-            self.last = Some(std::time::Instant::now()); self.start(ctx, move || check(previews));
+            self.last = Some(std::time::Instant::now()); self.start(ctx, move || check(previews, proxy_available));
         }
         ctx.request_repaint_after(interval.saturating_sub(self.last.map_or(Duration::ZERO, |t| t.elapsed())).max(Duration::from_secs(1)));
     }
@@ -296,14 +304,30 @@ impl Updater {
                 self.bytes.store(0,std::sync::atomic::Ordering::Relaxed);
                 let progress=self.bytes.clone();
                 self.view=View::Downloading(c.asset.size);
-                self.start(ctx, move || download(c,folder,progress));
+                let proxy_available = self.proxy_available;
+                self.start(ctx, move || download(c,folder,progress,proxy_available));
             }
             return None;
         }
         if let View::Downloading(total)=self.view {
-            Modal::new(Id::new("garlic-progress")).frame(p.frame(false)).show(ctx,|ui|{
-                label(ui,"Скачиваем обновление",20.0,p.text,true);
-                ui.add(ProgressBar::new(self.bytes.load(std::sync::atomic::Ordering::Relaxed) as f32 / total as f32).fill(p.accent).show_percentage());
+            let amount = self.bytes.load(std::sync::atomic::Ordering::Relaxed).min(total);
+            let fraction = amount as f32 / total.max(1) as f32;
+            Modal::new(Id::new("garlic-progress"))
+                .frame(p.frame(false).inner_margin(Margin::symmetric(16, 11)))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        label(ui, "Скачиваем обновление", 16.0, p.text, true);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            label(ui, format!("{:.0} %", fraction * 100.0), 13.0, p.muted, false);
+                        });
+                    });
+                    ui.add_space(3.0);
+                    let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+                    ui.painter().rect_filled(track, 3, p.selected);
+                    if amount > 0 {
+                        let fill = Rect::from_min_size(track.min, vec2(track.width() * fraction, track.height()));
+                        ui.painter().rect_filled(fill, 3, p.accent);
+                    }
             });
             ctx.request_repaint_after(Duration::from_millis(100));
             return None;

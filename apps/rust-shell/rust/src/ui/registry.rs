@@ -1,4 +1,4 @@
-use super::screens::{detail_row, link};
+use super::screens::{detail_row, framed, link};
 use super::*;
 use garlic_client_logic::management::{InfraOperation, FLEET, operator_node};
 use serde::Deserialize;
@@ -23,8 +23,10 @@ pub(super) struct Subscription {
     pub(super) enrollment_error: Option<String>,
     #[serde(default)]
     pub(super) current_device_id: Option<String>,
-    display_name: String,
+    pub(super) display_name: String,
     device_limit: Option<u64>,
+    #[serde(default)]
+    pub(super) premium_gb: Option<u64>,
     pub(super) devices: Vec<Device>,
     #[serde(default)]
     pub(super) maintenance_nodes: Option<Vec<String>>,
@@ -337,9 +339,25 @@ impl Demo {
         let inventory = sub.inventory.as_ref();
         let rows = inventory.and_then(|data| data["accounts"].as_array());
         let load_id = ui.id().with(("load-users", origin.as_str()));
+        let section_id = ui.id().with("account-section");
+        let mut services = ui.data(|data| data.get_temp::<bool>(section_id).unwrap_or_default());
         let mut action = None;
         let mut dismiss_key = false;
         ui.add_enabled_ui(self.infra_update.is_none(), |ui| {
+            framed(ui, p, true, 0.0, |ui| {
+                ui.columns(2, |columns| {
+                    for (column, (value, title)) in columns.iter_mut().zip([(false, "Подписки"), (true, "Служебные")]) {
+                        let (fill, ink) = if services == value { (p.accent, p.on_accent) } else { (p.page, p.text) };
+                        if column.add_sized([column.available_width(), 34.0],
+                            Button::new(RichText::new(title).color(ink))
+                                .fill(fill)
+                                .stroke(Stroke::NONE).corner_radius(17)).clicked() {
+                            services = value;
+                        }
+                    }
+                });
+            });
+            ui.data_mut(|data| data.insert_temp(section_id, services));
             if button(ui, p, "Обновить список", ButtonKind::Secondary).clicked()
                 || (rows.is_none() && !ui.data(|data| data.get_temp::<bool>(load_id).unwrap_or(false)))
             {
@@ -347,7 +365,7 @@ impl Demo {
                 ui.data_mut(|data| data.insert_temp(load_id, true));
             }
             if let Some(key) = inventory.and_then(|data| data["issued_account_key"].as_str()) {
-                p.frame(true).show(ui, |ui| {
+                framed(ui, p, true, 0.0, |ui| {
                     label(ui, "Ключ входа готов", 16.0, p.text, true);
                     if button(ui, p, "Скопировать ключ", ButtonKind::Primary).clicked() {
                         ui.ctx().copy_text(key.to_owned());
@@ -355,64 +373,136 @@ impl Demo {
                     dismiss_key = button(ui, p, "Готово", ButtonKind::Quiet).clicked();
                 });
             }
-            let name_id = ui.id().with("new-user-name");
-            let mut name = ui.data_mut(|data| data.get_temp::<String>(name_id)).unwrap_or_default();
-            input(ui, p, TextEdit::singleline(&mut name).hint_text("Имя нового пользователя").char_limit(64));
-            if ui.add_enabled_ui(!name.trim().is_empty() && name.trim().len() <= 64, |ui| {
-                button(ui, p, "Добавить пользователя", ButtonKind::Primary)
-            }).inner.clicked() {
-                action = Some(InfraOperation::AccountCreate { username: name.trim().into() });
-                name.clear();
+            if !services {
+                let name_id = ui.id().with("new-user-name");
+                let mut name = ui.data_mut(|data| data.get_temp::<String>(name_id)).unwrap_or_default();
+                input(ui, p, TextEdit::singleline(&mut name).hint_text("Имя новой подписки").char_limit(64));
+                if ui.add_enabled_ui(!name.trim().is_empty() && name.trim().len() <= 64, |ui| {
+                    button(ui, p, "Добавить подписку", ButtonKind::Primary)
+                }).inner.clicked() {
+                    action = Some(InfraOperation::AccountCreate { username: name.trim().into() });
+                    name.clear();
+                }
+                ui.data_mut(|data| data.insert_temp(name_id, name));
             }
-            ui.data_mut(|data| data.insert_temp(name_id, name));
             if let Some(rows) = rows {
-                if rows.is_empty() { label(ui, "Нет пользователей.", 14.0, p.muted, false); }
+                let mut groups = std::collections::BTreeMap::<(&str, &str), Vec<&Value>>::new();
                 for row in rows {
                     let Some(username) = row["username"].as_str() else { continue };
                     if username.starts_with("garlic-subscription-") { continue; }
-                    let admin = row["role"] == "admin";
-                    let enabled = row["enabled"] == true;
-                    ui.push_id(username, |ui| p.frame(false).show(ui, |ui| {
-                        label(ui, username, 17.0, p.text, true);
-                        let status = if admin { "Администратор" } else if !enabled { "Отключён" }
-                            else if row["status"] == "expired" { "Подписка истекла" } else { "Активен" };
-                        label(ui, status, 14.0, p.muted, false);
-                        let expires = row["subscription_expires_utc"].as_str();
-                        label(ui, expires.map_or_else(|| "Срок подписки не ограничен".into(),
-                            |value| format!("Подписка до {value}")), 14.0, p.muted, false);
-                        if let Some(limit) = row.get("device_limit") {
+                    let service = row["account_kind"] == "service" || (row["subscription_id"].is_null()
+                        && (username.starts_with("svc-") || username == "sni_gateway"));
+                    if services != service { continue; }
+                    let group = row["subscription_id"].as_str().unwrap_or(username);
+                    let title = row["subscription_name"].as_str().unwrap_or(username);
+                    groups.entry((title, group)).or_default().push(row);
+                }
+                if groups.is_empty() { label(ui, "Список пуст", 14.0, p.muted, false); }
+                for ((title, group), members) in groups {
+                    let representative = members[0];
+                    ui.push_id(group, |ui| framed(ui, p, true, 0.0, |ui| {
+                        label(ui, title, 17.0, p.text, true);
+                        if let Some(limit) = representative.get("device_limit") {
                             let limit = limit.as_u64().map_or_else(|| "без лимита".into(), |n| n.to_string());
-                            let count = row["active_devices"].as_u64().unwrap_or(0);
+                            let count = representative["active_devices"].as_u64().unwrap_or(0);
                             label(ui, format!("Устройства {count} · {limit}"), 14.0, p.muted, false);
                         }
-                        if !admin {
+                        if let Some(id) = representative["subscription_id"].as_str().filter(|_| !services) {
+                            let enabled = members.iter().any(|row| row["enabled"] == true);
+                            let admin = members.iter().any(|row| row["role"] == "admin");
                             ui.horizontal_wrapped(|ui| {
-                                if enabled && button(ui, p, "Выпустить ключ", ButtonKind::Quiet).clicked() {
-                                    action = Some(InfraOperation::AccountIssueKey { username: username.into() });
+                                if enabled && button(ui, p, "Ключ подписки", ButtonKind::Secondary).clicked() {
+                                    action = Some(InfraOperation::SubscriptionKey { id: id.into() });
                                 }
-                                if button(ui, p, if enabled { "Отключить" } else { "Включить" }, ButtonKind::Quiet).clicked() {
-                                    self.confirm = Some(Confirm::AccountEnabled {
-                                        origin: origin.clone(), username: username.into(), enabled: !enabled,
-                                    });
-                                }
-                                if button(ui, p, "Удалить", ButtonKind::Quiet).clicked() {
-                                    self.confirm = Some(Confirm::AccountRemove { origin: origin.clone(), username: username.into() });
+                                if !admin && button(ui, p, if enabled { "Отключить подписку" } else { "Включить подписку" }, ButtonKind::Quiet).clicked() {
+                                    action = Some(InfraOperation::SubscriptionEnabled { id: id.into(), enabled: !enabled });
                                 }
                             });
-                            ui.collapsing("Изменить срок подписки", |ui| {
-                                let key = ui.id().with("subscription-expiry");
-                                let mut value = ui.data_mut(|data| data.get_temp::<String>(key))
-                                    .unwrap_or_else(|| expires.unwrap_or("unlimited").into());
-                                input(ui, p, TextEdit::singleline(&mut value).hint_text("Дата UTC или unlimited").char_limit(64));
-                                ui.data_mut(|data| data.insert_temp(key, value.clone()));
-                                if !value.trim().is_empty() && button(ui, p, "Сохранить срок", ButtonKind::Secondary).clicked() {
-                                    action = Some(InfraOperation::AccountSubscription {
-                                        username: username.into(), subscription: value.trim().into(),
-                                    });
+                            if !admin {
+                                ui.collapsing("Срок подписки", |ui| {
+                                    let key = ui.id().with("group-expiry");
+                                    let mut expiry = ui.data_mut(|data| data.get_temp::<String>(key))
+                                        .unwrap_or_else(|| representative["subscription_expires_utc"].as_str().unwrap_or("unlimited").into());
+                                    input(ui, p, TextEdit::singleline(&mut expiry).hint_text("Дата UTC или unlimited").char_limit(64));
+                                    ui.data_mut(|data| data.insert_temp(key, expiry.clone()));
+                                    if !expiry.trim().is_empty() && button(ui, p, "Сохранить срок", ButtonKind::Secondary).clicked() {
+                                        action = Some(InfraOperation::SubscriptionExpiry { id: id.into(), expires: expiry.trim().into() });
+                                    }
+                                });
+                            }
+                            let active = representative["premium_gb"].as_u64();
+                            let title = active.map_or("Выдать премиум".into(), |quota| format!("★ Премиум · {quota} ГБ"));
+                            ui.collapsing(title, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (name, quota) in [("Light · 5 ГБ", 5), ("Premium · 20 ГБ", 20), ("Max · 100 ГБ", 100)] {
+                                        if button(ui, p, name, ButtonKind::Secondary).clicked() {
+                                            action = Some(InfraOperation::SubscriptionPremium { id: id.into(), quota_gb: quota });
+                                        }
+                                    }
+                                });
+                                let quota_id = ui.id().with("premium-quota");
+                                let mut quota = ui.data_mut(|data| data.get_temp::<String>(quota_id)).unwrap_or_default();
+                                input(ui, p, TextEdit::singleline(&mut quota).hint_text("Свой лимит, ГБ").char_limit(7));
+                                ui.data_mut(|data| data.insert_temp(quota_id, quota.clone()));
+                                if let Ok(value) = quota.parse::<u32>() {
+                                    if (1..=1_000_000).contains(&value) && button(ui, p, "Сохранить лимит", ButtonKind::Secondary).clicked() {
+                                        action = Some(InfraOperation::SubscriptionPremium { id: id.into(), quota_gb: value });
+                                    }
+                                }
+                                if active.is_some() && button(ui, p, "Снять премиум", ButtonKind::Quiet).clicked() {
+                                    action = Some(InfraOperation::SubscriptionPremium { id: id.into(), quota_gb: 0 });
                                 }
                             });
+                            return;
                         }
+                        let multiple = members.len() > 1;
+                        let show_members = |ui: &mut Ui| {
+                            for row in members {
+                                let Some(username) = row["username"].as_str() else { continue };
+                                let admin = row["role"] == "admin";
+                                let enabled = row["enabled"] == true;
+                                ui.push_id(username, |ui| {
+                                    if multiple || username != title { label(ui, username, 14.0, p.text, true); }
+                                    let status = if admin { "Администратор" } else if !enabled { "Отключён" }
+                                        else if row["status"] == "expired" { "Подписка истекла" } else { "Активен" };
+                                    label(ui, status, 14.0, p.muted, false);
+                                    let expires = row["subscription_expires_utc"].as_str();
+                                    if let Some(value) = expires { label(ui, format!("Подписка до {value}"), 14.0, p.muted, false); }
+                                    if !admin {
+                                        ui.horizontal_wrapped(|ui| {
+                                            if enabled && button(ui, p, "Выпустить ключ", ButtonKind::Quiet).clicked() {
+                                                action = Some(InfraOperation::AccountIssueKey { username: username.into() });
+                                            }
+                                            if button(ui, p, if enabled { "Отключить" } else { "Включить" }, ButtonKind::Quiet).clicked() {
+                                                self.confirm = Some(Confirm::AccountEnabled {
+                                                    origin: origin.clone(), username: username.into(), enabled: !enabled,
+                                                });
+                                            }
+                                            if button(ui, p, "Удалить", ButtonKind::Quiet).clicked() {
+                                                self.confirm = Some(Confirm::AccountRemove { origin: origin.clone(), username: username.into() });
+                                            }
+                                        });
+                                        if !services {
+                                            ui.collapsing("Изменить срок доступа", |ui| {
+                                                let key = ui.id().with("subscription-expiry");
+                                                let mut value = ui.data_mut(|data| data.get_temp::<String>(key))
+                                                    .unwrap_or_else(|| expires.unwrap_or("unlimited").into());
+                                                input(ui, p, TextEdit::singleline(&mut value).hint_text("Дата UTC или unlimited").char_limit(64));
+                                                ui.data_mut(|data| data.insert_temp(key, value.clone()));
+                                                if !value.trim().is_empty() && button(ui, p, "Сохранить срок", ButtonKind::Secondary).clicked() {
+                                                    action = Some(InfraOperation::AccountSubscription {
+                                                        username: username.into(), subscription: value.trim().into(),
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        };
+                        if multiple { ui.collapsing("Старые ключи", show_members); } else { show_members(ui); }
                     }));
+                    ui.add_space(6.0);
                 }
             }
         });
@@ -635,9 +725,14 @@ impl Demo {
             }) {
                 self.pairing_form.code = code;
             }
-            ui.collapsing(
-                "Привязать другое устройство",
-                |ui| {
+            let bind_id = ui.id().with("pair-device-form");
+            let mut open = ui.data(|data| data.get_temp::<bool>(bind_id).unwrap_or_default());
+            if link(ui, p, "devices", "Привязать другое устройство", "QR-код или код привязки").clicked() {
+                open = !open;
+                ui.data_mut(|data| data.insert_temp(bind_id, open));
+            }
+            if open {
+                framed(ui, p, true, 0.0, |ui| {
                     #[cfg(target_os = "android")]
                     if button(ui, p, "Сканировать QR-код", ButtonKind::Secondary).clicked()
                         && self.vpn_activity(|env, activity| {
@@ -676,8 +771,8 @@ impl Demo {
                             },
                         );
                     }
-                },
-            );
+                });
+            }
         }
         if button(ui, p, "Обновить", ButtonKind::Secondary).clicked() {
             self.load_registry(ui.ctx(), Operation::Read);

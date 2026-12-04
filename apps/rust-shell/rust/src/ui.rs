@@ -435,6 +435,9 @@ impl Demo {
         if action=="connect" {return self.toggle_mobile()}
         #[cfg(windows)]
         if action == "connect" {
+            if !self.connection.running() {
+                if let Ok(state) = self.session.request("/api/state", None) { self.state = state; }
+            }
             let proxy_only = self.text("scope") != "vpn";
             let needs_adapter = !proxy_only || windows_connection::has_application_routes(proxy_only, &self.state["rules"]);
             if needs_adapter && !self.connection.running() {
@@ -486,11 +489,12 @@ impl Demo {
     }
 
     fn show_destination(&mut self, page: Page) {
+        #[cfg(windows)]
+        if matches!(page, Page::Apps | Page::Split) {
+            if let Ok(state) = self.session.request("/api/state", None) { self.state = state; }
+        }
         #[cfg(any(windows, target_os = "android"))]
         {
-            if !matches!((self.page, page), (Page::Settings, Page::Users) | (Page::Users, Page::Settings)) {
-                self.registry = Default::default();
-            }
             if self.page == Page::Users && page != Page::Users {
                 self.clear_account_key();
             }
@@ -511,14 +515,15 @@ impl Demo {
         if key=="connected" {return self.connection.host.is_some()}
         self.state[key] == true
     }
-    fn profile(&self) -> &'static str {
+    fn profile(&self) -> &str {
         if self.flag("signedOut") {
-            "Вход"
-        } else if self.text("profile") == "work" {
-            "Рабочий"
-        } else {
-            "Личный"
+            return "Вход";
         }
+        #[cfg(any(windows, target_os = "android"))]
+        if let registry::RegistryView::Ready(subscription) = &self.registry {
+            return subscription.display_name.split_whitespace().next().unwrap_or("Аккаунт");
+        }
+        "Аккаунт"
     }
 
     fn apply_palette(&mut self, ctx: &Context) {
@@ -929,7 +934,7 @@ impl eframe::App for Demo {
         #[cfg(windows)]
         if self.verify.is_none() && !self.leaving {
             let previews = self.text("channel") == "preview";
-            self.updater.tick(ctx, previews, self.config.as_deref());
+            self.updater.tick(ctx, previews, self.config.as_deref(), self.connection.proxy_only && self.connection.host.is_some());
             if let Some(error) = self.migration.prompt(ctx, p) {
                 self.notice = Some(error);
             }

@@ -3,6 +3,8 @@ mod pairing;
 mod android;
 mod api;
 mod device;
+#[cfg(target_os = "android")]
+pub use device::InstallationSigner;
 mod jobs;
 mod metrics;
 pub mod maintenance;
@@ -210,6 +212,7 @@ fn run_inner(args: &[&str]) -> Result<Value, StateError> {
             api.server_management(&settings, endpoint, signed_in, serde_json::from_str(&input()?)?),
         #[cfg(windows)]
         ["subscription", "installation"] => api.admin(&settings, &cfg, "subscription-installation", None),
+        ["subscription", "key"] => api.admin(&settings, &cfg, "subscription-key", Some(&json!({}))),
         ["subscription", "view"] => api.admin(&settings, &cfg, "subscription-view", None),
         ["subscription"] => api.admin(&settings, &cfg, "subscription", None),
         ["subscription", "approve", name, "--code-stdin"] => api.admin(&settings, &cfg, "pair-approve", Some(&json!({"code":input()?,"name":name}))),

@@ -5,8 +5,13 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.provider.Settings;
+import android.view.Window;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -19,10 +24,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class GarlicUpdate {
     private static final String RELEASES = "https://api.github.com/repos/ifmain/Garlic/releases?per_page=50";
     private static final AtomicBoolean busy = new AtomicBoolean();
-    private static HttpURLConnection connect(String address) throws IOException {
-        HttpURLConnection conn = (HttpURLConnection)new URL(address).openConnection();
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(30000);
+    private static HttpURLConnection connect(GarlicActivity activity, String address, boolean download) throws IOException {
+        int port = activity.updateProxyPort();
+        Proxy proxy = port > 0 ? new Proxy(Proxy.Type.HTTP, new InetSocketAddress("127.0.0.1", port)) : Proxy.NO_PROXY;
+        HttpURLConnection conn = (HttpURLConnection)new URL(address).openConnection(proxy);
+        conn.setConnectTimeout(4500);
+        conn.setReadTimeout(download ? 30000 : 8000);
         conn.setRequestProperty("User-Agent", "Garlic-Android-Updater");
         return conn;
     }
@@ -30,6 +37,7 @@ final class GarlicUpdate {
     private static final long FOREGROUND_RECHECK_MS = 60000;
     private static volatile long lastCheck = -CHECK_INTERVAL_MS;
     private static volatile boolean lastChannel;
+    private static volatile int lastProxyPort;
     private static String dismissed = "";
     private static AlertDialog dialog;
     private static volatile Offer offer;
@@ -47,18 +55,42 @@ final class GarlicUpdate {
         if (dialog != null) dialog.dismiss();
         dialog=null;
     }
+    private static int dp(Activity activity, int value) {
+        return Math.round(value * activity.getResources().getDisplayMetrics().density);
+    }
+    private static void showPanel(Activity activity, AlertDialog panel, boolean dark) {
+        panel.show();
+        Window window = panel.getWindow();
+        if (window == null) return;
+        GradientDrawable surface = new GradientDrawable();
+        surface.setColor(dark ? 0xff242424 : 0xffffffff);
+        surface.setCornerRadius(dp(activity, 22));
+        surface.setStroke(dp(activity, 1), dark ? 0xff464646 : 0xffdedede);
+        window.setBackgroundDrawable(surface);
+        int width = activity.getWindow().getDecorView().getWidth();
+        if (width > dp(activity, 48)) {
+            window.setLayout(Math.min(width - dp(activity, 40), dp(activity, 460)),
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        for (int action : new int[]{AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE}) {
+            if (panel.getButton(action) != null) panel.getButton(action).setTextColor(dark ? -1 : 0xff222222);
+        }
+    }
     private static boolean present(GarlicActivity activity, boolean channel, boolean manual) {
         if (activity.isFinishing() || activity.isDestroyed() || !activity.hasWindowFocus()) return false;
         if (dialog!=null && dialog.isShowing()) return true;
         boolean dark=(activity.getResources().getConfiguration().uiMode & 48)==32;
         AlertDialog.Builder builder=new AlertDialog.Builder(activity,dark?android.R.style.Theme_Material_Dialog_Alert:android.R.style.Theme_Material_Light_Dialog_Alert);
         if (percent>=0) {
-            android.widget.ProgressBar bar=new android.widget.ProgressBar(activity,null,android.R.attr.progressBarStyleHorizontal);
-            int pad=(int)(24*activity.getResources().getDisplayMetrics().density);
-            bar.setPadding(pad,pad/2,pad,pad/2);
-            bar.setProgressTintList(android.content.res.ColorStateList.valueOf(dark?-1:0xff222222));
-            AlertDialog progress=builder.setTitle("Скачиваем обновление").setView(bar).setCancelable(false).create();
-            dialog=progress; progress.show();
+            ProgressBar bar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setProgressTintList(ColorStateList.valueOf(dark ? -1 : 0xff222222));
+            bar.setProgressBackgroundTintList(ColorStateList.valueOf(dark ? 0xff484848 : 0xffe6e6e6));
+            LinearLayout content = new LinearLayout(activity);
+            content.setPadding(dp(activity, 24), dp(activity, 12), dp(activity, 24), dp(activity, 22));
+            content.addView(bar, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(activity, 6)));
+            AlertDialog progress = builder.setTitle("Скачиваем обновление").setView(content).setCancelable(false).create();
+            dialog = progress;
+            showPanel(activity, progress, dark);
             bar.post(new Runnable(){public void run(){
                 if(!progress.isShowing()) return;
                 int value=percent;
@@ -79,9 +111,7 @@ final class GarlicUpdate {
             }).setCancelable(!item.important);
         if(!item.important) builder.setNegativeButton("Позже",(d,w)->dismissed=item.tag);
         dialog=builder.create();dialog.setOnCancelListener(d->dismissed=item.tag);
-        dialog.show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(dark?-1:0xff222222);
-        if(!item.important)dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(dark?-1:0xff222222);
+        showPanel(activity, dialog, dark);
         return true;
     }
     static void automatic(GarlicActivity activity) {
@@ -93,7 +123,7 @@ final class GarlicUpdate {
     private static void checkIfDue(GarlicActivity activity, long interval) {
         boolean channel = activity.includePrereleases();
         if (showReady(activity, channel, false) || present(activity, channel, false)) return;
-        if (channel != lastChannel || android.os.SystemClock.elapsedRealtime() - lastCheck >= interval)
+        if (channel != lastChannel || activity.updateProxyPort() != lastProxyPort || android.os.SystemClock.elapsedRealtime() - lastCheck >= interval)
             start(activity, channel, true);
     }
     static void start(GarlicActivity activity, boolean channel) {
@@ -120,22 +150,20 @@ final class GarlicUpdate {
         dialog=builder.create();
         dialog.setOnCancelListener(d->dismissed=version);
         dialog.setOnDismissListener(d->dialog=null);
-        dialog.show();
-        int ink=dark ? android.graphics.Color.WHITE : android.graphics.Color.BLACK;
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(ink);
-        if (!important) dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(ink);
+        showPanel(activity, dialog, dark);
         return true;
     }
     private static void start(GarlicActivity activity, boolean includePrereleases, boolean silent) {
         if (!busy.compareAndSet(false, true)) return;
         lastChannel = includePrereleases;
+        lastProxyPort = activity.updateProxyPort();
         lastCheck = android.os.SystemClock.elapsedRealtime();
         if (!silent) Toast.makeText(activity, "Проверяем обновления…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             try {
                 PackageManager pm = activity.getPackageManager();
                 PackageInfo installed = pm.getPackageInfo(activity.getPackageName(), PackageManager.GET_SIGNATURES);
-                HttpURLConnection index = connect(RELEASES);
+                HttpURLConnection index = connect(activity, RELEASES, false);
                 ByteArrayOutputStream data = new ByteArrayOutputStream();
                 try (InputStream input = index.getInputStream()) {
                     copy(input, data, 4L << 20, null);
@@ -216,7 +244,7 @@ final class GarlicUpdate {
                 long size = asset.getLong("size");
                 if (size <= 0 || size > (256L << 20)) throw new IOException("Некорректный размер APK");
                 MessageDigest hash = MessageDigest.getInstance("SHA-256");
-                HttpURLConnection conn = connect(url);
+                HttpURLConnection conn = connect(activity, url, true);
                 try (InputStream input = conn.getInputStream(); OutputStream out = new FileOutputStream(tmp)) {
                     if (copy(input, out, size, hash) != size) throw new IOException("Загрузка прервана");
                 } finally { conn.disconnect(); }

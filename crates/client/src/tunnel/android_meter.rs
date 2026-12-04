@@ -35,3 +35,12 @@ impl<D: AsyncWrite + Unpin> AsyncWrite for Meter<D> {
         Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }
+static UPDATE_PROXY_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+pub fn update_proxy_port() -> u16 {
+    UPDATE_PROXY_PORT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn set_update_proxy_port(port: u16) {
+    UPDATE_PROXY_PORT.store(port, std::sync::atomic::Ordering::Release);
+}

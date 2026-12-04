@@ -29,6 +29,11 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_ready(_: JNIEnv, _: JCla
     READY.load(Ordering::Acquire) as jboolean
 }
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_updateProxyPort(_: JNIEnv, _: JClass) -> jint {
+    if STOP.load(Ordering::Acquire) || !READY.load(Ordering::Acquire) { return 0; }
+    i32::from(garlic_internal_network::android_meter::update_proxy_port())
+}
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
     mut env: JNIEnv,
     service: JObject,
@@ -84,6 +89,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
             crate::control_route::reachable(&origin, &ca, |url| garlic_internal_network::maintenance::origin_available(url,&maintenance)).unwrap_or(origin)
         } else { origin };
         if STOP.load(Ordering::Acquire) { return Ok(()); }
+        let signer = crate::ui::android_identity::lease_signer(env.get_java_vm()?);
         if matches!(mode.as_str(),"garlic"|"trust"|"garlic-ru") {
             let route=format!("{} · {}",if mode=="trust" {"TrustTunnel"} else {"Garlic"},origin);
             record(&route);
@@ -103,7 +109,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
             origins.retain(|url| garlic_internal_network::maintenance::origin_available(url, &maintenance));
             if origins.is_empty() { return Err("route under maintenance".into()); }
             record("Запуск транспорта Garlic");
-            return garlic_internal_network::run_mobile_garlic(fd, files, &origins, ingress, &key, &id, &ca, &STOP, &READY, &record).inspect_err(|_| record("Транспорт Garlic не завершил подключение или потерял канал"));
+            return garlic_internal_network::run_mobile_garlic(fd, files, &origins, ingress, &key, &id, &ca, &STOP, &READY, &record, signer).inspect_err(|_| record("Транспорт Garlic не завершил подключение или потерял канал"));
         }
         let ingress = mode == "trust-ru";
         let reserve_only = mode == "dev";
@@ -134,6 +140,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
         let allow_retry = mode == "trust" && reserve.is_none();
         let initial = garlic_internal_network::run_mobile_route(
             fd, &origin, &key, &ca, &id, &STOP, &READY, reserve, ingress, reserve_only, &maintenance, &record,
+            Some(signer.clone()),
         );
         let unreachable = initial.as_ref().err().is_some_and(|error| {
             garlic_internal_network::trusttunnel_transport_unavailable(error.as_ref())
@@ -149,7 +156,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
                 let route=env.new_string(format!("TrustTunnel · {alternate}"))?;
                 env.set_field(&service,"route","Ljava/lang/String;",JValue::Object(&route))?;
                 return garlic_internal_network::run_mobile_route(fd,alternate,&key,&ca,&id,&STOP,&READY,
-                    None,false,false,&maintenance,&record);
+                    None,false,false,&maintenance,&record,Some(signer));
             }
         }
         initial

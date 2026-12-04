@@ -472,6 +472,7 @@ impl Api {
         let (method, path) = match op {
             "account" => (Method::GET, "/v1/auth/me"),
             "subscription" | "subscription-view" | "subscription-installation" => (Method::GET, "/v1/subscription/me"),
+            "subscription-key" => (Method::POST, "/v1/subscription/key"),
             "pair-approve" => (Method::POST, "/v1/subscription/pair/approve"),
             "device-revoke" => (Method::POST, "/v1/subscription/device/revoke"),
             "list" => (Method::GET, "/v1/auth/users"),
@@ -576,8 +577,8 @@ impl Api {
         let name = &proof["name"];
         let pair = json!({"code":proof["code"], "name":name});
         if self.call(endpoint, Method::POST, "/v1/subscription/pair/approve", Some(token), None, Some(&pair)).is_err() {
-            live["enrollment_error"] = json!("Сервер не подтвердил привязку этого компьютера. Проверьте доступ и лимит устройств.");
-            return Ok(live);
+            crate::subscription_cloud::forget(settings)?;
+            return Err("Сервер не подтвердил привязку этого компьютера. Проверьте доступ и лимит устройств.".into());
         }
         let mut updated = self.call(endpoint, Method::GET, "/v1/subscription/me", Some(token), None, None)?;
         if !updated["devices"].as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == proof["id"] && row["name"] == proof["name"])) {

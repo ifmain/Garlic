@@ -339,7 +339,7 @@ pub fn save_mobile_session(files: &Path, origin: &str, key: &str) -> Result<(), 
 #[cfg(target_os = "android")]
 pub fn run_mobile_garlic(
     fd: i32, files: &Path, origins: &[&str], ingress: bool, key: &str, device_id: &str, pem: &[u8],
-    stop: &AtomicBool, ready: &AtomicBool, event: &(dyn Fn(&str) + Sync),
+    stop: &AtomicBool, ready: &AtomicBool, event: &(dyn Fn(&str) + Sync), signer: crate::device::InstallationSigner,
 ) -> Result<(), StateError> {
     let endpoints = origins.iter().map(|origin| crate::settings::origin(origin)).collect::<Result<Vec<_>, _>>()?;
     if endpoints.is_empty() || endpoints.iter().any(|url| !url.starts_with("https://")) {
@@ -367,10 +367,11 @@ pub fn run_mobile_garlic(
     let traffic = Arc::new(crate::metrics::Traffic::default());
     let transport_traffic = traffic.clone();
     let worker = thread::Builder::new().name("garlic-mobile-proxy".into()).spawn(move || {
-        proxy::serve_inner(&settings, &cfg, api, "127.0.0.1:0".parse()?, proxy_stop, Some(tx), None, Some((session, Some(transport_traffic))))
+        proxy::serve_inner(&settings, &cfg, api, "127.0.0.1:0".parse()?, proxy_stop, Some(tx), None, Some((session, transport_traffic, Some(signer))))
     })?;
     let result = (|| -> Result<(), StateError> {
         let address = rx.recv_timeout(Duration::from_secs(10))?;
+        crate::tunnel::android_meter::set_update_proxy_port(address.port());
         let started = std::time::Instant::now();
         let tun = crate::tunnel::android(fd, address)?;
         event("Проверка передачи данных через Garlic");
@@ -411,6 +412,7 @@ pub fn run_mobile_garlic(
     })();
     signal.store(true, Ordering::Release);
     ready.store(false, Ordering::Release);
+    crate::tunnel::android_meter::set_update_proxy_port(0);
     worker.join().map_err(|_| "Garlic proxy thread terminated")??;
     result
 }

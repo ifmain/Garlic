@@ -138,6 +138,10 @@ impl State {
 
     pub fn snapshot(&self) -> Value {
         let mut data = self.data.clone();
+        #[cfg(windows)]
+        if let Some(rules) = self.rules_path.as_ref().and_then(|path| garlic_state::read::<BTreeMap<String, String>>(path).ok()) {
+            data["rules"] = json!(rules);
+        }
         data["journal"] = json!(self.journal);
         data["cleared"] = json!(self.journal.is_empty());
         data["publicRooms"] = json!(
