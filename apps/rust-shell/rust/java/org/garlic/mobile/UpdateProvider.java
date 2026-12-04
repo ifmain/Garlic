@@ -16,24 +16,36 @@ public final class UpdateProvider extends ContentProvider {
     static Uri uri(Context context) {
         return Uri.parse("content://" + context.getPackageName() + ".updates/garlic-update.apk");
     }
-    private void check(Uri input) {
-        if (!uri(getContext()).equals(input)) throw new IllegalArgumentException("Unknown update");
+    static Uri journalUri(Context context, String name) {
+        return uri(context).buildUpon().path("/journal/" + name).build();
+    }
+    private File sharedFile(Uri input) {
+        Context context = getContext();
+        if (uri(context).equals(input)) return apk(context);
+        String name = input.getLastPathSegment();
+        if (name != null && name.matches("garlic-journal-[0-9]{8}-[0-9]{6}-[a-f0-9-]{36}\\.txt")
+            && journalUri(context, name).equals(input)) {
+            return new File(context.getCacheDir(), name);
+        }
+        throw new IllegalArgumentException("Unknown shared file");
     }
     @Override public boolean onCreate() { return true; }
-    @Override public String getType(Uri input) { check(input); return "application/vnd.android.package-archive"; }
+    @Override public String getType(Uri input) {
+        return sharedFile(input).getName().endsWith(".apk")
+            ? "application/vnd.android.package-archive" : "text/plain";
+    }
     @Override public ParcelFileDescriptor openFile(Uri input, String mode) throws FileNotFoundException {
-        check(input);
         if (!"r".equals(mode)) throw new FileNotFoundException();
-        return ParcelFileDescriptor.open(apk(getContext()), ParcelFileDescriptor.MODE_READ_ONLY);
+        return ParcelFileDescriptor.open(sharedFile(input), ParcelFileDescriptor.MODE_READ_ONLY);
     }
     @Override public Cursor query(Uri input, String[] columns, String selection, String[] args, String order) {
-        check(input);
+        File file = sharedFile(input);
         if (columns == null) columns = new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
         MatrixCursor cursor = new MatrixCursor(columns);
         MatrixCursor.RowBuilder row = cursor.newRow();
         for (String column : columns) {
-            if (OpenableColumns.DISPLAY_NAME.equals(column)) row.add("garlic-update.apk");
-            else if (OpenableColumns.SIZE.equals(column)) row.add(apk(getContext()).length());
+            if (OpenableColumns.DISPLAY_NAME.equals(column)) row.add(file.getName());
+            else if (OpenableColumns.SIZE.equals(column)) row.add(file.length());
             else row.add(null);
         }
         return cursor;

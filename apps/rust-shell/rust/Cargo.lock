@@ -1921,6 +1921,11 @@ dependencies = [
 [[package]]
 name = "garlic-client-logic"
 version = "0.9.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "url",
+]
 
 [[package]]
 name = "garlic-demo"
@@ -1931,6 +1936,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "eframe",
  "garlic-client",
+ "garlic-client-logic",
  "garlic-snapshot-wire",
  "garlic-state",
  "getrandom 0.3.4",

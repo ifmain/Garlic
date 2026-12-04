@@ -1172,11 +1172,24 @@ impl Demo {
     fn logs(&mut self, ui: &mut Ui) {
         #[cfg(target_os="android")]
         {
-            let text=self.config.as_ref().and_then(|d|std::fs::read_to_string(d.join("vpn-events.log")).ok()).unwrap_or_default();
-            if text.is_empty() { ui.label("Пока нет событий подключения"); }
-            else {
-                if button(ui,self.palette,"Поделиться журналом",ButtonKind::Secondary).clicked(){self.share_log(&text);}
-                for line in text.lines().rev(){ui.label(line);}
+            let text = self.config.as_ref()
+                .and_then(|d| std::fs::read_to_string(d.join("vpn-events.log")).ok()).unwrap_or_default();
+            let p = self.palette;
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!text.is_empty(), |ui| {
+                    if button(ui, p, "Отправить файл", ButtonKind::Primary).clicked() {
+                        self.share_log();
+                    }
+                    if button(ui, p, "Очистить журнал", ButtonKind::Secondary).clicked() {
+                        self.confirm = Some(Confirm::ClearLog);
+                    }
+                });
+            });
+            if text.is_empty() {
+                ui.label("Пока нет событий подключения");
+            }
+            for line in text.lines().rev() {
+                ui.label(line);
             }
             return;
         }
@@ -1230,12 +1243,7 @@ impl Demo {
             Ok::<_, String>((output, path))
         })();
         match result {
-            Ok((output, path)) => {
-                if self.android {
-                    #[cfg(target_os = "android")]
-                    self.share_log(&output);
-                }
-                let _ = output;
+            Ok((_, path)) => {
                 self.notice = Some(format!("Журнал сохранён. {}", path.display()));
             }
             Err(error) if !error.is_empty() => {
@@ -1636,7 +1644,7 @@ fn desktop_vpn_card_positions_survive_disconnect() {
         ctx.set_fonts(fonts);
         let mut demo = Demo {
             connection: Default::default(), updater: Default::default(), migration: Default::default(), registry: Default::default(),
-            pairing_form: Default::default(), session: Session {address: "127.0.0.1:1".parse().unwrap(), token: String::new()},
+            pairing_form: Default::default(), infra_update: None, session: Session {address: "127.0.0.1:1".parse().unwrap(), token: String::new()},
             state: serde_json::json!({"scope":"vpn"}), config: None, export: None, android: false,
             palette: Palette::new(false), page: Page::Vpn, menu: false, route_protocol: "trust".into(),
             route: String::new(), manual: false, logo: None, notice: None, confirm: None,

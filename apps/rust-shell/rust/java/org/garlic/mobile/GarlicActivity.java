@@ -160,6 +160,30 @@ public class GarlicActivity extends NativeActivity {
         }
     }
 
+    public boolean clearVpnJournal() {
+        try {
+            VpnJournal.clear(this);
+            return true;
+        } catch (java.io.IOException error) {
+            return false;
+        }
+    }
+
+    public void shareVpnJournal() {
+        new Thread(() -> {
+            try {
+                java.io.File file = VpnJournal.snapshot(this);
+                Uri uri = UpdateProvider.journalUri(this, file.getName());
+                Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                share.setClipData(android.content.ClipData.newRawUri("Garlic journal", uri));
+                runOnUiThread(() -> startActivity(Intent.createChooser(share, "Отправить журнал Garlic")));
+            } catch (java.io.IOException error) {
+                scanMessage("Не удалось подготовить файл журнала.");
+            }
+        }, "Garlic journal export").start();
+    }
+
     private static final int REQUEST_PAIR_CAMERA = 8220, REQUEST_PAIR_PHOTO = 8221;
     private final java.util.concurrent.atomic.AtomicReference<String> pairingScan =
         new java.util.concurrent.atomic.AtomicReference<>();

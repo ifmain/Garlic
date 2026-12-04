@@ -426,17 +426,29 @@ impl Api {
         )
     }
     #[cfg(windows)]
-    pub(crate) fn server_management(&self, settings: &Settings, endpoint: &str, change: Option<Value>) -> Result<Value, StateError> {
+    pub(crate) fn server_management(&self, settings: &Settings, endpoint: &str, signed_in: &str,
+        action: crate::maintenance::InfraOperation) -> Result<Value, StateError> {
         let endpoint = origin(endpoint)?;
-        let sessions = settings.sessions()?;
-        let session = sessions.entries.get(&endpoint).filter(|s| s.expires_at > time()).ok_or("no current session for this node")?;
-        if let Some(body) = change {
-            self.call(&endpoint, Method::POST, "/v1/infra/maintenance", Some(&session.token), None, Some(&body))?;
+        let signed_in = origin(signed_in)?;
+        if endpoint != signed_in && (crate::maintenance::operator_node(&endpoint).is_none()
+            || crate::maintenance::operator_node(&signed_in).is_none())
+        {
+            return Err("server is outside the configured fleet".into());
         }
-        let inventory = self.call(&endpoint, Method::GET, "/v1/infra/services", Some(&session.token), None, None)?;
-        let mut view = self.call(&endpoint, Method::GET, "/v1/subscription/me", Some(&session.token), None, None)?;
-        crate::maintenance::remember(settings, &endpoint, &view)?;
-        view["management_origin"] = json!(endpoint);
+        let sessions = settings.sessions()?;
+        let session = sessions.entries.get(&signed_in).filter(|s| s.expires_at > time())
+            .ok_or("no current management session")?;
+        if let Some((path, body)) = action.mutation() {
+            self.call(&endpoint, Method::POST, path, Some(&session.token), None, Some(&body))?;
+        }
+        let mut inventory = self.call(&endpoint, Method::GET, "/v1/infra/services", Some(&session.token), None, None)?;
+        if action.reads_accounts() {
+            inventory["accounts"] = self.call(&endpoint, Method::GET, "/v1/auth/users", Some(&session.token), None, None)?;
+        }
+        let mut view = self.call(&signed_in, Method::GET, "/v1/subscription/me", Some(&session.token), None, None)?;
+        crate::maintenance::remember(settings, &signed_in, &view)?;
+        view["management_origin"] = json!(signed_in);
+        inventory["endpoint"] = json!(endpoint);
         view["inventory"] = inventory;
         Ok(view)
     }

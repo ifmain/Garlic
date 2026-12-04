@@ -1,5 +1,6 @@
 use super::screens::{detail_row, link};
 use super::*;
+use garlic_client_logic::management::{InfraOperation, FLEET, operator_node};
 use serde::Deserialize;
 #[cfg(windows)]
 use std::io::Write;
@@ -49,7 +50,7 @@ pub(super) enum Operation {
     #[cfg(windows)] Login(String,String),
     Read,
     Revoke(String),
-    Infra { origin: String, change: Option<(String, bool)> },
+    Infra { endpoint: String, origin: String, action: InfraOperation },
     Approve { name: String, code: String },
 }
 
@@ -67,11 +68,16 @@ fn read_subscription(operation: Operation) -> Result<Subscription, &'static str>
     let path = std::env::current_exe()
         .map_err(|_| "Не удалось определить путь к Garlic.")?
         .with_file_name("garlic-internal-network.exe");
-    if let Operation::Infra { origin, change } = &operation {
-        let mut query = Command::new(&path);
-        query.args(["infra", origin]);
-        if let Some((node, enabled)) = change { query.args([node.as_str(), if *enabled {"on"} else {"off"}]); }
-        let output = query.creation_flags(0x08000000).stdin(Stdio::null()).output().map_err(|_| "Не удалось запустить Garlic.")?;
+    if let Operation::Infra { endpoint, origin, action } = &operation {
+        let mut query = Command::new(&path)
+            .args(["infra", endpoint, origin, "--action-stdin"])
+            .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().map_err(|_| "Не удалось запустить Garlic.")?;
+        let body = serde_json::to_vec(action).map_err(|_| "Не удалось подготовить запрос управления.")?;
+        let mut input = query.stdin.take().ok_or("Недоступен ввод запроса.")?;
+        input.write_all(&body).map_err(|_| "Не удалось передать запрос управления.")?;
+        drop(input);
+        let output = query.wait_with_output().map_err(|_| "Garlic не вернул результат управления.")?;
         if !output.status.success() { return Err("Не удалось получить подтверждение от сервера."); }
         return serde_json::from_slice(&output.stdout).map_err(|_| "Не удалось прочитать состояние служб.");
     }
@@ -161,6 +167,14 @@ pub(super) fn input(ui: &mut Ui, p: Palette, field: TextEdit<'_>) {
 
 impl Demo {
     pub(super) fn poll_registry(&mut self) {
+        if let Some(receiver) = self.infra_update.take() {
+            match receiver.try_recv() {
+                Ok(Ok(data)) => self.registry = RegistryView::Ready(data),
+                Ok(Err(message)) => self.notice = Some(message.into()),
+                Err(mpsc::TryRecvError::Disconnected) => self.notice = Some("Сервер не ответил на запрос управления.".into()),
+                Err(mpsc::TryRecvError::Empty) => self.infra_update = Some(receiver),
+            }
+        }
         if let RegistryView::Loading(receive) = &self.registry {
             match receive.try_recv() {
                 Ok(Ok(data)) => self.registry = RegistryView::Ready(data),
@@ -180,39 +194,96 @@ impl Demo {
         let RegistryView::Ready(sub) = &self.registry else { return };
         let Some(origin) = sub.management_origin.as_ref().filter(|_| sub.manage_servers) else { return };
         let p = self.palette;
+        let endpoint = sub.inventory.as_ref().and_then(|v| v["endpoint"].as_str()).unwrap_or(origin);
         let mut operation = None;
-        ui.collapsing("Управление серверами", |ui| {
-            label(ui, origin, 14.0, p.muted, false);
-            if button(ui, p, "Обновить состояние служб", ButtonKind::Secondary).clicked() {
-                operation = Some(Operation::Infra { origin: origin.clone(), change: None });
-            }
-            if let Some(inventory) = &sub.inventory {
-                if let Some(rows) = inventory["services"].as_array() {
-                    for row in rows {
-                        let state = match row["state"].as_str() {
-                            Some("active") => "Работает", Some("inactive") => "Остановлена",
-                            Some("failed") => "Ошибка", Some("unknown") | None => "Нет данных", Some(other) => other,
-                        };
-                        label(ui, format!("{} · {} · {state}", row["name"].as_str().unwrap_or("Служба"), row["source"].as_str().unwrap_or("")), 14.0, p.text, false);
-                    }
-                }
-                if let Some(leases) = inventory["device_leases"].as_bool() {
-                    label(ui, if leases {"Проверка сессий устройств включена"} else {"Проверка сессий устройств выключена"}, 14.0, p.muted, false);
-                }
-            }
-            if let Some(nodes) = &sub.maintenance_nodes {
-                for node in ["t1","t2","s1","s2","s3"] {
-                    let active = nodes.iter().any(|id| id == node);
+        ui.add_enabled_ui(self.infra_update.is_none(), |ui| {
+            ui.collapsing("Управление серверами", |ui| {
+                if operator_node(origin).is_some() {
                     ui.horizontal_wrapped(|ui| {
-                        label(ui, node.to_uppercase(), 15.0, p.text, true);
-                        if button(ui, p, if active {"Вернуть в работу"} else {"На обслуживание"}, ButtonKind::Quiet).clicked() {
-                            operation = Some(Operation::Infra { origin: origin.clone(), change: Some((node.into(), !active)) });
+                        for (name, node) in FLEET {
+                            if ui.selectable_label(operator_node(endpoint) == operator_node(node), name).clicked() {
+                                operation = Some((node, InfraOperation::Inspect));
+                            }
                         }
                     });
                 }
-            }
+                if button(ui, p, "Обновить состояние служб", ButtonKind::Secondary).clicked() {
+                    operation = Some((endpoint, InfraOperation::Inspect));
+                }
+                if let Some(inventory) = &sub.inventory {
+                    if let Some(rows) = inventory["services"].as_array() {
+                        for row in rows {
+                            let state = match row["state"].as_str() {
+                                Some("active") => "Работает", Some("inactive") => "Остановлена",
+                                Some("failed") => "Ошибка", Some("unknown") | None => "Нет данных", Some(other) => other,
+                            };
+                            label(ui, format!("{} · {state}", row["name"].as_str().unwrap_or("Служба")), 14.0, p.text, false);
+                        }
+                    }
+                    if let Some(profile) = inventory["stunnel"]["profile"].as_str() {
+                        let active = inventory["stunnel"]["active"].as_bool().unwrap_or(false);
+                        let title = if active {"Остановить Stunnel"} else {"Запустить Stunnel"};
+                        if button(ui,p,title,ButtonKind::Secondary).clicked() {
+                            operation = Some((endpoint, InfraOperation::Stunnel { profile:profile.into(), enabled:!active }));
+                        }
+                    }
+                    if let Some(leases) = inventory["device_leases"].as_bool() {
+                        label(ui, if leases {"Проверка сессий устройств включена"} else {"Поддерживаются старые клиенты без сессии устройства"}, 14.0, p.muted, false);
+                    }
+                }
+                if let Some(nodes) = &sub.maintenance_nodes {
+                    for (name, _) in FLEET {
+                        let node = name.to_ascii_lowercase();
+                        let active = nodes.contains(&node);
+                        ui.horizontal_wrapped(|ui| {
+                            label(ui, name, 15.0, p.text, true);
+                            if button(ui, p, if active {"Вернуть в работу"} else {"На обслуживание"}, ButtonKind::Quiet).clicked() {
+                                operation = Some((endpoint, InfraOperation::Maintenance { node, enabled:!active }));
+                            }
+                        });
+                    }
+                }
+            });
+            ui.collapsing("Управление аккаунтами", |ui| {
+                if button(ui, p, "Обновить список аккаунтов", ButtonKind::Secondary).clicked() {
+                    operation = Some((origin.as_str(), InfraOperation::Accounts));
+                }
+                if let Some(rows) = sub.inventory.as_ref().and_then(|v| v["accounts"].as_array()) {
+                    for row in rows {
+                        let Some(username) = row["username"].as_str() else { continue };
+                        let admin = row["role"] == "admin";
+                        let enabled = row["enabled"] == true;
+                        ui.push_id(username, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                label(ui, username, 15.0, p.text, true);
+                                label(ui, if admin {"Администратор"} else if enabled {"Активен"} else {"Отключён"}, 14.0, p.muted, false);
+                                if !admin && button(ui, p, if enabled {"Отключить"} else {"Включить"}, ButtonKind::Quiet).clicked() {
+                                    self.confirm = Some(Confirm::AccountEnabled {
+                                        origin:origin.clone(), username:username.into(), enabled:!enabled,
+                                    });
+                                }
+                            });
+                            ui.collapsing("Срок подписки", |ui| {
+                                let key = ui.id().with("subscription-expiry");
+                                let mut value = ui.data_mut(|data| data.get_temp::<String>(key))
+                                    .unwrap_or_else(|| row["subscription_expires_utc"].as_str().unwrap_or("unlimited").into());
+                                input(ui, p, TextEdit::singleline(&mut value).hint_text("Дата UTC или unlimited").char_limit(64));
+                                ui.data_mut(|data| data.insert_temp(key, value.clone()));
+                                if !value.trim().is_empty() && button(ui, p, "Сохранить срок", ButtonKind::Secondary).clicked() {
+                                    operation = Some((origin.as_str(), InfraOperation::AccountSubscription {
+                                        username:username.into(), subscription:value.trim().into(),
+                                    }));
+                                }
+                            });
+                        });
+                    }
+                }
+            });
         });
-        if let Some(op) = operation { self.load_registry(ui.ctx(), op); }
+        if let Some((endpoint, action)) = operation {
+            let op = Operation::Infra { endpoint:endpoint.into(), origin:origin.clone(), action };
+            self.load_registry(ui.ctx(), op);
+        }
     }
 
     pub(super) fn load_registry(&mut self, ctx: &Context, operation: Operation) {
@@ -222,6 +293,7 @@ impl Demo {
         };
         #[cfg(target_os = "android")]
         let app = self.android_app.clone();
+        let administrative = matches!(operation, Operation::Infra { .. });
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -232,7 +304,12 @@ impl Demo {
             let _ = send.send(result);
             ctx.request_repaint();
         });
-        self.registry = RegistryView::Loading(receive);
+        if administrative {
+            self.infra_update = Some(receive);
+        } else {
+            self.infra_update = None;
+            self.registry = RegistryView::Loading(receive);
+        }
     }
 }
 

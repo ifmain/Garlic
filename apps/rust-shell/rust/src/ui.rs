@@ -150,6 +150,7 @@ enum Confirm {
     },
     SignOut,
     ClearLog,
+    AccountEnabled { origin: String, username: String, enabled: bool },
 }
 
 #[cfg(windows)]
@@ -170,6 +171,7 @@ struct Demo {
     #[cfg(any(windows, target_os = "android"))]
     registry: registry::RegistryView,
     #[cfg(any(windows, target_os = "android"))]
+    infra_update: Option<std::sync::mpsc::Receiver<Result<registry::Subscription, &'static str>>>,
     pairing_form: registry::PairingForm,
     session: Session,
     state: Value,
@@ -296,6 +298,7 @@ pub fn run(
                 registry: Default::default(),
                 #[cfg(any(windows, target_os = "android"))]
                 pairing_form: Default::default(),
+                infra_update: None,
                 state: session
                     .request("/api/state", None)
                     .map_err(std::io::Error::other)?,
@@ -448,6 +451,7 @@ impl Demo {
                     self.reserve_ui.cancel();
                     self.registry = Default::default();
                     self.pairing_form = Default::default();
+                    self.infra_update = None;
                 }
                 self.state = state;
                 true
@@ -651,6 +655,11 @@ impl Demo {
                 "Активное подключение этого профиля завершится.",
                 "Выйти",
             ),
+            Confirm::AccountEnabled { enabled, .. } => if enabled {
+                ("Включить аккаунт?", "Ранее отозванные ключи потребуется выпустить заново.", "Включить")
+            } else {
+                ("Отключить аккаунт?", "Действующие ключи и подключения этого аккаунта будут отозваны.", "Отключить")
+            },
             Confirm::ClearLog => (
                 "Очистить журнал?",
                 "Записи этого сеанса будут удалены.",
@@ -686,7 +695,16 @@ impl Demo {
                 Confirm::SignOut => {
                     self.command("sign-out", "", &[]);
                 }
+                Confirm::AccountEnabled { origin, username, enabled } => {
+                    self.load_registry(ctx, registry::Operation::Infra {
+                        endpoint: origin.clone(), origin,
+                        action: garlic_client_logic::management::InfraOperation::AccountEnabled { username, enabled },
+                    });
+                }
                 Confirm::ClearLog => {
+                    #[cfg(target_os = "android")]
+                    self.clear_vpn_log();
+                    #[cfg(not(target_os = "android"))]
                     self.command("clear-log", "", &[]);
                 }
             }

@@ -145,11 +145,8 @@ public class GarlicVpn extends VpnService {
         ticker.post(sample);
         return START_NOT_STICKY;
     }
-    private synchronized void event(String message) {
-        java.io.File file=new java.io.File(getFilesDir(),"vpn-events.log");
-        try (java.io.FileWriter writer=new java.io.FileWriter(file,file.length()<32768)) {
-            writer.write(new java.util.Date()+"  "+message+"\n");
-        } catch(java.io.IOException ignored) {}
+    private void event(String message) {
+        VpnJournal.record(this, message);
     }
     void end() {stopping = true; phase = 4; halt();}
     @Override public void onRevoke() {end(); super.onRevoke();}

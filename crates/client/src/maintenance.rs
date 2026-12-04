@@ -1,14 +1,4 @@
-/// Match all supported names for a fleet node before opening a transport socket.
-pub fn fleet_node(host: &str) -> Option<&'static str> {
-    match host.trim_end_matches('.').to_ascii_lowercase().as_str() {
-        "t1.cs2u.ru" | "80.64.31.193" => Some("t1"),
-        "t2.cs2u.ru" | "w3.cs2u.ru" | "194.87.111.169" => Some("t2"),
-        "s1.cs2u.ru" => Some("s1"),
-        "s2.cs2u.ru" | "179.254.152.111" => Some("s2"),
-        "s3.cs2u.ru" | "212.34.147.227" => Some("s3"),
-        _ => None,
-    }
-}
+pub use garlic_client_logic::management::{fleet_node, FLEET, InfraOperation, operator_node};
 
 pub fn host_available(host: &str, maintenance: &[String]) -> bool {
     fleet_node(host).is_none_or(|id| !maintenance.iter().any(|node| node == id))

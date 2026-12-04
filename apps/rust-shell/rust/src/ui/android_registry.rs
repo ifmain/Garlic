@@ -297,7 +297,9 @@ impl Access {
         });
         let read_only=matches!(operation, Operation::Read);
         let nodes = maintenance_nodes(self.ca.as_deref().and_then(Path::parent))?;
-        if !garlic_internal_network::maintenance::origin_available(self.origin.as_str(), &nodes) {
+        if !matches!(operation, Operation::Infra { .. })
+            && !garlic_internal_network::maintenance::origin_available(self.origin.as_str(), &nodes)
+        {
             if read_only {
                 if let Some(view) = cloud.as_ref().and_then(|cloud| cloud.read()) { return Ok(view); }
             }
@@ -306,10 +308,8 @@ impl Access {
         if !read_only {
             if let Some(cloud)=&cloud {cloud.forget()?;}
         }
-        let call = |path, body: Option<Value>| {
-            let url = self
-                .origin
-                .join(path)
+        let call_at = |origin: &Url, path, body: Option<Value>| {
+            let url = origin.join(path)
                 .map_err(|_| "Неверный адрес сервера.")?;
             let req = match body {
                 Some(json) => client.post(url).json(&json),
@@ -333,15 +333,33 @@ impl Access {
                 _ => Err("Координатор не подтвердил операцию."),
             }
         };
+        let call = |path, body| call_at(&self.origin, path, body);
         if self.key.is_none() && !matches!(operation, Operation::Read) {
             return Err("Для управления устройствами войдите по ключу подписки.");
         }
         let mut inventory = None;
         match operation {
-            Operation::Infra { origin, change } => {
-                if origin.trim_end_matches('/') != self.origin.as_str().trim_end_matches('/') { return Err("Сеанс сервера изменился."); }
-                if let Some((node, enabled)) = change { call("/v1/infra/maintenance", Some(serde_json::json!({"node":node,"enabled":enabled})))?; }
-                inventory = Some(call("/v1/infra/services", None)?.json::<Value>().map_err(|_| "Не удалось прочитать состояние служб.")?);
+            Operation::Infra { endpoint, origin, action } => {
+                if origin.trim_end_matches('/') != self.origin.as_str().trim_end_matches('/') {
+                    return Err("Сеанс сервера изменился.");
+                }
+                let target = trusted_origin(&endpoint)?;
+                use garlic_internal_network::maintenance::operator_node;
+                if target != self.origin &&
+                    (operator_node(target.as_str()).is_none() || operator_node(self.origin.as_str()).is_none()) {
+                    return Err("Сервер отсутствует в списке узлов Garlic.");
+                }
+                if let Some((path, body)) = action.mutation() {
+                    call_at(&target, path, Some(body))?;
+                }
+                let mut status = call_at(&target, "/v1/infra/services", None)?.json::<Value>()
+                    .map_err(|_| "Не удалось прочитать состояние служб.")?;
+                if action.reads_accounts() {
+                    status["accounts"] = call_at(&target, "/v1/auth/users", None)?.json::<Value>()
+                        .map_err(|_| "Не удалось прочитать список аккаунтов.")?;
+                }
+                status["endpoint"] = serde_json::json!(target.as_str());
+                inventory = Some(status);
             }
             Operation::Read => (),
             Operation::Revoke(id) => {

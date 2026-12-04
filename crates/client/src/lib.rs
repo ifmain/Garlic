@@ -175,9 +175,13 @@ pub fn run(args: &[&str]) -> Result<Value, StateError> {
         }
         ["account"] => api.admin(&settings, &cfg, "account", None),
         #[cfg(windows)]
-        ["infra", endpoint] => api.server_management(&settings, endpoint, None),
+        ["infra", endpoint] => api.server_management(&settings, endpoint, endpoint, maintenance::InfraOperation::Inspect),
         #[cfg(windows)]
-        ["infra", endpoint, node, state @ ("on" | "off")] => api.server_management(&settings, endpoint, Some(json!({"node":node,"enabled":*state == "on"}))),
+        ["infra", endpoint, node, state @ ("on" | "off")] => api.server_management(&settings, endpoint, endpoint,
+            maintenance::InfraOperation::Maintenance { node:(*node).to_owned(), enabled:*state == "on" }),
+        #[cfg(windows)]
+        ["infra", endpoint, signed_in, "--action-stdin"] =>
+            api.server_management(&settings, endpoint, signed_in, serde_json::from_str(&input()?)?),
         #[cfg(windows)]
         ["subscription", "installation"] => api.admin(&settings, &cfg, "subscription-installation", None),
         ["subscription", "view"] => api.admin(&settings, &cfg, "subscription-view", None),
