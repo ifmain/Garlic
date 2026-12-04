@@ -278,6 +278,8 @@ public class GarlicActivity extends NativeActivity {
         }
     }
     private volatile long barOverlap;
+    private volatile String installedVersion = "";
+
     private int barDimension(String name) {
         int resource=getResources().getIdentifier(name,"dimen","android");
         return resource==0 ? 0 : getResources().getDimensionPixelSize(resource);
@@ -300,6 +302,8 @@ public class GarlicActivity extends NativeActivity {
     }
     @Override protected void onCreate(android.os.Bundle state) {
         super.onCreate(state);
+        try { installedVersion = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
         getWindow().getDecorView().getViewTreeObserver().addOnGlobalLayoutListener(this::updateBars);
     }
     public long overlappedBars() {return barOverlap;}
@@ -317,7 +321,6 @@ public class GarlicActivity extends NativeActivity {
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         if (focused) {
-            GarlicUpdate.foreground(this);
             getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN |
                 android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
             if (android.os.Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(true);
@@ -337,6 +340,8 @@ public class GarlicActivity extends NativeActivity {
     public void openUpdates() {
         runOnUiThread(() -> GarlicUpdate.start(this, includePrereleases()));
     }
+    String installedVersion() { return installedVersion; }
+    public String updateBanner() { return GarlicUpdate.banner(this); }
     public int tunnelStatus() {return phase;}
     public void disconnectTunnel() {
         runOnUiThread(() -> {

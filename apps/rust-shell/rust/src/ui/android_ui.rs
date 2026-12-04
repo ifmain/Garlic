@@ -4,6 +4,39 @@ use jni::objects::{JObject, JValue};
 use ndk::configuration::UiModeNight;
 
 impl Demo {
+    pub(super) fn android_update_banner(&self, ui: &mut Ui) {
+        use std::time::{Duration, Instant};
+
+        let id = Id::new("android-update-banner");
+        let interval = Duration::from_secs(1);
+        ui.ctx().request_repaint_after(interval);
+        let cached = ui.data_mut(|data| data.get_temp::<(Instant, String)>(id));
+        let text = match cached {
+            Some((read_at, text)) if read_at.elapsed() < interval => text,
+            _ => {
+                let text = self.vpn_activity(|env, activity| {
+                    let value = env.call_method(activity, "updateBanner", "()Ljava/lang/String;", &[])?.l()?;
+                    let text: String = env.get_string(&jni::objects::JString::from(value))?.into();
+                    Ok(text)
+                }).unwrap_or_default();
+                ui.data_mut(|data| data.insert_temp(id, (Instant::now(), text.clone())));
+                text
+            }
+        };
+        if text.is_empty() {
+            return;
+        }
+        let p = self.palette;
+        p.frame(true).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            label(ui, text, 14.0, p.text, true);
+            if button(ui, p, "Подробнее", ButtonKind::Secondary).clicked() {
+                let _ = self.vpn_activity(|env, activity| env.call_method(activity, "openUpdates", "()V", &[])?.v());
+            }
+        });
+        ui.add_space(8.0);
+    }
+
     pub(super) fn android_theme(&self) -> ThemePreference {
         if self.android_app.config().ui_mode_night() == UiModeNight::Yes {
             ThemePreference::Dark

@@ -651,6 +651,8 @@ impl Demo {
             });
             ui.add_space(8.0);
         }
+        #[cfg(target_os = "android")]
+        self.android_update_banner(ui);
         self.show_page(ui, compact);
     }
 
