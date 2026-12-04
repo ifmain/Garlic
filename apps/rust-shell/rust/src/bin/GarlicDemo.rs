@@ -73,14 +73,47 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .windows(2)
         .find(|pair| pair[0] == "--verify-ui")
         .map(|pair| pair[1].clone().into());
+    #[cfg(windows)]
+    let software = args.iter().any(|arg| arg == "--software-rendering");
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([930.0, 740.0])
             .with_min_inner_size([450.0, 460.0]),
+        #[cfg(windows)]
+        wgpu_options: windows_graphics(software),
         ..Default::default()
     };
-    let result = ui::run(session, options, config, export, verify, false);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ui::run(session, options, config, export, verify, false)
+    }));
     drop(process.stdin.take());
     let _ = process.wait();
-    result.map_err(Into::into)
+    let result = match result {
+        Ok(result) => result.map_err(Into::into),
+        Err(_) => Err(io::Error::other("Ошибка запуска графического интерфейса.").into()),
+    };
+    #[cfg(windows)]
+    if result.is_err() && !software {
+        Command::new(std::env::current_exe()?).args(&args[1..])
+            .arg("--software-rendering").spawn()?;
+        return Ok(());
+    }
+    result
+}
+
+#[cfg(windows)]
+fn windows_graphics(software: bool) -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetupCreateNew};
+    let mut setup = WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    setup.instance_descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    if software {
+        setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+            adapters.iter().find(|adapter| {
+                adapter.get_info().device_type == wgpu::DeviceType::Cpu
+                    && surface.is_none_or(|surface| adapter.is_surface_supported(surface))
+            }).cloned().ok_or_else(|| "В Windows недоступен программный адаптер Direct3D.".into())
+        }));
+    }
+    WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() }
 }

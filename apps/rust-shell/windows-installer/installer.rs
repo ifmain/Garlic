@@ -61,4 +61,16 @@ fn install() -> io::Result<()> {
     Ok(())
 }
 
-fn main() -> io::Result<()> { install() }
+fn main() -> io::Result<()> {
+    let result = install();
+    if let Err(error) = &result {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(owner: *mut std::ffi::c_void, text: *const u16, title: *const u16, flags: u32) -> i32;
+        }
+        let body: Vec<_> = format!("Не удалось установить Garlic.\n{error}").encode_utf16().chain([0]).collect();
+        let title: Vec<_> = "Garlic Beta".encode_utf16().chain([0]).collect();
+        unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), 0x10); }
+    }
+    result
+}

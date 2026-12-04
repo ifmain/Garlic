@@ -312,7 +312,7 @@ pub fn run(
                 history: Vec::new(),
                 menu: false,
                 #[cfg(any(windows, target_os = "android"))]
-                route_protocol: "trust".into(),
+                route_protocol: "garlic".into(),
                 #[cfg(target_os="android")]
                 system_bars_dark: None,
                 route: "garlic".into(),
@@ -356,7 +356,7 @@ pub fn run(
             }
             #[cfg(any(windows, target_os="android"))]
             if let Some(id) = demo.config.as_ref().and_then(|d| std::fs::read_to_string(d.join("route-protocol")).ok()) {
-                if matches!(id.as_str(), "garlic" | "dev") { demo.route_protocol = id; }
+                if matches!(id.as_str(), "garlic" | "trust" | "dev") { demo.route_protocol = id; }
             }
             if demo.verify.is_none() {
                 if let Some(theme) = demo
