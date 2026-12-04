@@ -13,6 +13,9 @@ use std::{
 
 #[derive(Deserialize)]
 pub(super) struct Subscription {
+    #[cfg(target_os = "android")]
+    #[serde(default)]
+    device_session: Option<String>,
     #[serde(default)]
     pub(super) manage_servers: bool,
     #[serde(default)]
@@ -205,7 +208,17 @@ impl Demo {
         }
         if let RegistryView::Loading(receive) = &self.registry {
             match receive.try_recv() {
-                Ok(Ok(data)) => self.registry = RegistryView::Ready(data),
+                Ok(Ok(data)) => {
+                    #[cfg(target_os = "android")]
+                    let data = {
+                        let mut data = data;
+                        if let Some(token) = data.device_session.take() {
+                            self.mobile_login.apply_device_session(token);
+                        }
+                        data
+                    };
+                    self.registry = RegistryView::Ready(data);
+                }
                 Ok(Err(message)) => self.registry = RegistryView::Failed(message),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.registry = RegistryView::Failed("Не удалось прочитать подписку.")
@@ -563,9 +576,11 @@ impl Demo {
         }
         #[cfg(target_os = "android")]
         if self.mobile_login.session.is_none() {
+            let paste = button(ui, self.palette, "Вставить ключ подписки", ButtonKind::Secondary).clicked()
+                .then(|| self.clipboard_text().unwrap_or_default());
             match self
                 .mobile_login
-                .form(ui, self.palette, self.config.as_ref())
+                .form(ui, self.palette, self.config.as_ref(), paste.as_deref())
             {
                 Ok(true) => self.load_registry(ui.ctx(), Operation::Read),
                 Ok(false) => (),
@@ -691,10 +706,17 @@ impl Demo {
                     }
                 }
                 #[cfg(target_os = "android")]
-                if ui.button("Ввести другой ключ").clicked() {
-                    self.mobile_login.session = None;
-                    self.registry = RegistryView::Idle;
-                    return;
+                {
+                    if *message == DEVICE_SIGN_IN_REQUIRED {
+                        if button(ui, p, "Войти заново", ButtonKind::Primary).clicked() {
+                            self.reenter_android_subscription();
+                            return;
+                        }
+                    } else if ui.button("Ввести другой ключ").clicked() {
+                        self.mobile_login.session = None;
+                        self.registry = RegistryView::Idle;
+                        return;
+                    }
                 }
             }
             _ => {
@@ -703,15 +725,6 @@ impl Demo {
             }
         }
         ui.add_space(12.0);
-        #[cfg(target_os = "android")]
-        if !can_manage
-            && matches!(self.registry, RegistryView::Ready(_))
-            && button(ui, p, "Войти по ключу подписки", ButtonKind::Secondary).clicked()
-        {
-            self.mobile_login.session = None;
-            self.registry = RegistryView::Idle;
-            return;
-        }
         if can_manage
             && self.page == Page::Devices
             && matches!(self.registry, RegistryView::Ready(_))
@@ -756,6 +769,16 @@ impl Demo {
                             .hint_text("Код привязки")
                             .char_limit(256),
                     );
+                    #[cfg(target_os = "android")]
+                    if button(ui, p, "Вставить код", ButtonKind::Secondary).clicked() {
+                        let code = self.clipboard_text().unwrap_or_default();
+                        let code = code.trim();
+                        if code.starts_with("garlic:pair:v1:") && code.len() <= 256 {
+                            self.pairing_form.code = code.into();
+                        } else {
+                            self.notice = Some("В буфере обмена нет кода привязки Garlic.".into());
+                        }
+                    }
                     let ready = self.pairing_form.code.trim().starts_with("garlic:pair:v1:");
                     if ui
                         .add_enabled_ui(ready, |ui| button(ui, p, "Привязать", ButtonKind::Primary))

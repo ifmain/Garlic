@@ -11,11 +11,14 @@ import java.util.UUID;
 public class GarlicVpn extends VpnService {
     static { System.loadLibrary("garlic_demo"); }
     static final String CONTROL = "org.garlic.mobile.VPN_CONTROL";
-    static final int QUERY = 1, STOP = 2;
+    static final int QUERY = 1, STOP = 2, ACKNOWLEDGE_AUTHORIZATION = 3;
+    private static final int AUTHORIZATION_REQUIRED = -2;
+    private static final int DEVICE_IN_USE = -3;
     private Thread worker;
     private volatile String route = "";
     private final android.os.Messenger control = new android.os.Messenger(new android.os.Handler(android.os.Looper.getMainLooper(), message -> {
         if (message.what == STOP && worker != null) end();
+        if (message.what == ACKNOWLEDGE_AUTHORIZATION && phase == AUTHORIZATION_REQUIRED && worker == null) phase = 0;
         if (message.replyTo != null) {
             android.os.Message reply = android.os.Message.obtain(null, QUERY, status(), 0);
             reply.getData().putString("route", route);
@@ -32,7 +35,7 @@ public class GarlicVpn extends VpnService {
     private static native void halt();
     private static native boolean ready();
     private static native int updateProxyPort();
-    private native boolean runTunnel(int fd, String origin, String key, String device, String directory, String mode);
+    private native int runTunnel(int fd, String origin, String key, String device, String directory, String mode);
     private boolean stopping;
     static int status() {return phase == 2 && ready() ? 3 : phase;}
     private static native long trafficBytes(boolean download);
@@ -116,6 +119,7 @@ public class GarlicVpn extends VpnService {
         final String id = device;
         event("Запуск системного VPN");
         worker = new Thread(() -> {
+            int outcome = -1;
             try {
                 Builder b = new Builder().setSession("Garlic").setMtu(1500).addAddress("10.254.254.1",32)
                     .addRoute("0.0.0.0",0).addDnsServer("1.1.1.1").addDisallowedApplication(getPackageName());
@@ -123,22 +127,29 @@ public class GarlicVpn extends VpnService {
                     if (tun == null) event("Android не разрешил создать VPN");
                     else {
                         event("Android создал TUN");
-                        if (!runTunnel(tun.getFd(), request[0], request[1], id, getFilesDir().getAbsolutePath(), request[2]))
+                        outcome = runTunnel(tun.getFd(), request[0], request[1], id, getFilesDir().getAbsolutePath(), request[2]);
+                        if (outcome == AUTHORIZATION_REQUIRED)
+                            event("Устройство не авторизовано. Требуется повторный вход.");
+                        else if (outcome == DEVICE_IN_USE)
+                            event("Подписка используется на другом устройстве.");
+                        else if (outcome < 0)
                             event("Соединение с выходным узлом завершилось с ошибкой");
                     }
                 }
             } catch (Exception error) { event("Ошибка Android: "+error.getClass().getSimpleName());
             } finally {
+                final int finalPhase = outcome == AUTHORIZATION_REQUIRED || outcome == DEVICE_IN_USE ? outcome : -1;
                 new android.os.Handler(getMainLooper()).post(() -> {
                     ticker.removeCallbacks(sample);
                     worker = null;
-                    phase = stopping ? 0 : -1;
+                    phase = stopping ? 0 : finalPhase;
                     stopForeground(STOP_FOREGROUND_REMOVE);
                     stopSelf();
                 });
             }
         }, "Garlic tunnel");
-        selected = request[2].startsWith("garlic") ? "Garlic" : request[2].startsWith("trust") ? "TrustTunnel" : "Dev · HTTPS";
+        String mode = request[2].startsWith("takeover-") ? request[2].substring(9) : request[2];
+        selected = mode.startsWith("garlic") ? "Garlic" : mode.startsWith("trust") ? "TrustTunnel" : "Dev · HTTPS";
         previousText = "";
         lastDown = trafficBytes(true); lastUp = trafficBytes(false); lastTime = android.os.SystemClock.elapsedRealtime();
         startedAt = lastTime;

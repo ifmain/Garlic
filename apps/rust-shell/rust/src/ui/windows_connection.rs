@@ -14,12 +14,18 @@ pub(super) struct Connection {
     stopping: bool,
     pub(super) proxy_only: bool,
     pub(super) failed: bool,
+    pub(super) authorization_required: bool,
+    pub(super) device_in_use: bool,
     proxy_port_in_use: bool,
 }
 
 impl Connection {
     pub(super) fn status(&self) -> &'static str {
-        if self.stopping {
+        if self.authorization_required {
+            "Устройство не авторизовано"
+        } else if self.device_in_use {
+            "Подписка используется на другом устройстве"
+        } else if self.stopping {
             "Отключение…"
         } else if self.host.is_some() {
             "Подключено"
@@ -32,7 +38,7 @@ impl Connection {
     pub(super) fn running(&self) -> bool {
         self.child.is_some()
     }
-    pub(super) fn toggle(&mut self, proxy_only: bool, protocol: &str, country: &str, rules: &serde_json::Value) -> std::io::Result<()> {
+    pub(super) fn toggle(&mut self, proxy_only: bool, protocol: &str, country: &str, rules: &serde_json::Value, takeover: bool) -> std::io::Result<()> {
         #[cfg(debug_assertions)]
         if let Some(path)=std::env::var_os("GARLIC_UI_TRACE") {
             if let Ok(mut log)=std::fs::OpenOptions::new().append(true).create(true).open(path) {
@@ -50,6 +56,7 @@ impl Connection {
         let path = std::env::current_exe()?.with_file_name("garlic-internal-network.exe");
         let mut command = Command::new(&path);
         command.env(garlic_client_logic::WINDOWS_LOCAL_PROXY_ENV, "1");
+        command.env("GARLIC_TAKEOVER_DEVICE", if takeover { "1" } else { "0" });
         if let Some(directory) = std::env::var_os("LOCALAPPDATA") {
             use garlic_client_logic::diagnostics;
             command.env(diagnostics::PATH_ENV, std::path::PathBuf::from(directory).join("Garlic Demo").join(diagnostics::FILE))
@@ -100,6 +107,8 @@ impl Connection {
         self.proxy_only = proxy_only;
         self.proxy_port_in_use = false;
         self.failed = false;
+        self.authorization_required = false;
+        self.device_in_use = false;
         self.child = Some(child);
         Ok(())
     }
@@ -111,6 +120,14 @@ impl Connection {
                         if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
                             if event["state"] == "error" && event["code"] == "proxy_port_in_use" {
                                 self.proxy_port_in_use = true;
+                            }
+                            if !self.stopping && event["state"] == "error" && event["code"] == "device_not_authorized" {
+                                self.authorization_required = true;
+                                self.host = None;
+                            }
+                            if !self.stopping && event["state"] == "error" && event["code"] == "device_in_use" {
+                                self.device_in_use = true;
+                                self.host = None;
                             }
                             if !self.stopping && event["state"] == "ready" {
                                 if event["route"] == "personal-https-reserve" {
@@ -131,7 +148,7 @@ impl Connection {
         let failed = !self.stopping && !status.success();
         self.failed = failed;
         self.stopping = false;
-        failed.then(|| if self.proxy_port_in_use {
+        (failed && !self.authorization_required && !self.device_in_use).then(|| if self.proxy_port_in_use {
             format!("Локальный прокси не запустился. Адрес {} уже занят.", garlic_client_logic::WINDOWS_LOCAL_PROXY)
         } else {
             "Не удалось подключиться. Проверьте подписку, доступ к выходу и права на создание сетевого адаптера.".into()
@@ -153,7 +170,7 @@ pub(super) fn has_application_routes(proxy_only: bool, rules: &serde_json::Value
     proxy_only && rules.as_object().is_some_and(|rules| rules.values().any(|rule| rule == "vpn"))
 }
 
-pub(super) fn elevate_for_adapter(proxy_only: bool) -> std::io::Result<bool> {
+pub(super) fn elevate_for_adapter(proxy_only: bool, takeover: bool) -> std::io::Result<bool> {
     use std::{os::windows::ffi::OsStrExt, ptr};
     use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
     if unsafe { IsUserAnAdmin() } != 0 {
@@ -165,12 +182,15 @@ pub(super) fn elevate_for_adapter(proxy_only: bool) -> std::io::Result<bool> {
         .chain(Some(0))
         .collect();
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let mode = if proxy_only { "--connect-proxy" } else { "--connect-system" };
+    let switch = if takeover { " --takeover" } else { "" };
+    let args = wide(&format!("--wait-for-instance {mode}{switch}"));
     let result = unsafe {
         ShellExecuteW(
             ptr::null_mut(),
             wide("runas").as_ptr(),
             exe.as_ptr(),
-            wide(if proxy_only { "--wait-for-instance --connect-proxy" } else { "--wait-for-instance --connect-system" }).as_ptr(),
+            args.as_ptr(),
             ptr::null(),
             1,
         )

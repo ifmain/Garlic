@@ -37,6 +37,39 @@ pub struct Devices {
 
 pub type InstallationSigner = std::sync::Arc<dyn Fn() -> Result<String, StateError> + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceAccessError {
+    NotAuthorized,
+    InUse,
+}
+
+impl std::fmt::Display for DeviceAccessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAuthorized => "device_not_authorized",
+            Self::InUse => "HTTP 409: device_in_use",
+        })
+    }
+}
+
+impl std::error::Error for DeviceAccessError {}
+
+impl DeviceAccessError {
+    fn from_code(status: u16, code: &str) -> Option<Self> {
+        match (status, code) {
+            (403, "device_not_authorized") | (409, "invalid_device_binding") => Some(Self::NotAuthorized),
+            (409, "device_in_use") => Some(Self::InUse),
+            _ => None,
+        }
+    }
+
+    pub fn from_response(status: u16, body: &[u8]) -> Option<Self> {
+        let payload = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+        let detail = &payload["error"];
+        Self::from_code(status, detail.as_str().or_else(|| detail["code"].as_str())?)
+    }
+}
+
 impl Devices {
     #[cfg(target_os="android")]
     pub(crate) fn seed_installation(settings: &Settings, device_id: Uuid) -> Result<(), StateError> {
@@ -195,9 +228,16 @@ impl Devices {
                 if lease.expires_at <= time() || lease.token.is_empty() {
                     continue;
                 }
-                if self.renew(url, session, &mut lease).is_ok() {
-                    renewed = Some(lease);
-                    break;
+                match self.renew(url, session, &mut lease) {
+                    Ok(()) => {
+                        renewed = Some(lease);
+                        break;
+                    }
+                    Err(error) if error.downcast_ref() == Some(&DeviceAccessError::NotAuthorized) => {
+                        self.forget_rejected(url, &lease.token);
+                        return Err(error);
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -258,7 +298,8 @@ impl Devices {
             s.known.remove(url);
         }
     }
-    pub fn maintain(&self) {
+    pub fn maintain(&self) -> Option<DeviceAccessError> {
+        let mut authorization = None;
         let due: Vec<_> = self.state.lock().unwrap().entries.iter()
             .filter(|(_, e)| e.lease.expires_at <= time() + 35)
             .map(|(url, e)| (url.clone(), e.session.clone(), e.lease.clone()))
@@ -266,7 +307,10 @@ impl Devices {
         for (url, session, mut lease) in due {
             // A slow authority must not stall unrelated connections using cached leases.
             if let Err(error) = self.renew(&url, &session, &mut lease) {
-                if error.to_string() == "HTTP 409: device_in_use" {
+                if let Some(reason) = error.downcast_ref::<DeviceAccessError>() {
+                    authorization = Some(*reason);
+                    self.forget_rejected(&url, &lease.token);
+                } else if error.to_string() == "HTTP 409: device_in_use" {
                     self.forget_rejected(&url, &lease.token);
                 }
                 continue;
@@ -279,6 +323,7 @@ impl Devices {
             let _ = self.record(&url, &lease, false);
             s.known.insert(url, lease);
         }
+        authorization
     }
     pub fn release(&self) {
         let mut s = self.state.lock().unwrap();
@@ -317,6 +362,17 @@ mod tests {
     use crate::settings::Config;
     use std::{io::{BufRead, BufReader, Write}, net::TcpListener, sync::mpsc, thread, time::Duration};
 
+    #[test]
+    fn device_denial_is_distinct_from_network_errors_and_occupied_slots() {
+        let classify = DeviceAccessError::from_response;
+        assert_eq!(classify(403, br#"{"error":"device_not_authorized"}"#), Some(DeviceAccessError::NotAuthorized));
+        assert_eq!(classify(409, br#"{"error":{"code":"invalid_device_binding"}}"#), Some(DeviceAccessError::NotAuthorized));
+        assert_eq!(classify(409, br#"{"error":"device_in_use"}"#), Some(DeviceAccessError::InUse));
+        assert_eq!(classify(409, br#"{"error":"device_limit_reached"}"#), None);
+        assert_eq!(classify(403, br#"{"error":"installation_proof_required"}"#), None);
+        assert_eq!(classify(503, br#"{"error":"device_not_authorized"}"#), None);
+        assert_eq!(classify(403, b"Forbidden"), None);
+    }
     #[test]
     fn stalled_claim_does_not_hold_other_issuers_cache() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());

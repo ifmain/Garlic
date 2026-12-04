@@ -182,8 +182,9 @@ pub fn managed_garlic(
     let signal = stop.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     let proxy_address = desktop_proxy_address(!system);
+    let takeover = std::env::var("GARLIC_TAKEOVER_DEVICE").as_deref() == Ok("1");
     let worker = thread::spawn(move || crate::proxy::serve_inner(
-        &settings, &cfg, api, proxy_address, signal, Some(tx), None, Some((session, Arc::default(), None)))
+        &settings, &cfg, api, proxy_address, signal, Some(tx), None, Some((session, Arc::default(), None)), takeover)
         .inspect_err(|error| report_proxy_bind(error.as_ref())));
     let result = (|| -> Result<(), StateError> {
         let proxy = rx.recv_timeout(std::time::Duration::from_secs(10))?;

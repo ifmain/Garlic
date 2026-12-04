@@ -69,6 +69,8 @@ struct Proxy {
     timeout: Duration,
     cooldown: Duration,
     stop: Arc<AtomicBool>,
+    managed_subscription: bool,
+    device_failure: Mutex<Option<crate::DeviceAccessError>>,
     tunnel_ready: Option<Arc<AtomicBool>>,
     active: AtomicUsize,
     address: SocketAddr,
@@ -154,6 +156,13 @@ pub(super) fn receive_proxy_request(s:&mut TcpStream, allow_udp:bool)->Result<Re
     }
 }
 impl Proxy {
+    fn stop_for_device_authorization(&self, error: crate::DeviceAccessError) {
+        if self.managed_subscription {
+            *self.device_failure.lock().unwrap() = Some(error);
+            self.stop.store(true, Ordering::Release);
+        }
+    }
+
     fn log_transport_error(&self, event: &'static str, endpoint: &Endpoint, error: &str) {
         let route = if endpoint.route == Route::Direct { "direct" } else { "ingress" };
         crate::journal::write(&self.settings.config, event,
@@ -508,7 +517,11 @@ impl Proxy {
                     self.metrics
                         .route_error(&endpoint.url, endpoint.route, &e.to_string());
                     fallback_reason = crate::journal::reason(&e.to_string());
-                    let retry = garlic_client_logic::retry_allowed(Some(&e.to_string()));
+                    let authorization_lost = e.downcast_ref::<crate::DeviceAccessError>();
+                    if let Some(error) = authorization_lost {
+                        self.stop_for_device_authorization(*error);
+                    }
+                    let retry = authorization_lost.is_none() && garlic_client_logic::retry_allowed(Some(&e.to_string()));
                     last_error = e;
                     if !retry {
                         if !peers.is_empty() {
@@ -714,7 +727,7 @@ pub fn serve(
     tunnel_ready: Option<Arc<AtomicBool>>,
 ) -> Result<(), StateError> {
     crate::journal::write(&settings.config, "proxy_start", match cfg.mode.as_str() { "auto" => "auto", "direct" => "direct", "ru" => "ingress", _ => "unknown" });
-    let result = serve_inner(settings, cfg, api, address, stop, ready, tunnel_ready, None);
+    let result = serve_inner(settings, cfg, api, address, stop, ready, tunnel_ready, None, false);
     match &result {
         Err(e) => crate::journal::write(&settings.config, "proxy_error", crate::journal::reason(&e.to_string())),
         Ok(()) => crate::journal::write(&settings.config, "proxy_stop", ""),
@@ -730,6 +743,7 @@ pub(crate) fn serve_inner(
     ready: Option<std::sync::mpsc::SyncSender<SocketAddr>>,
     tunnel_ready: Option<Arc<AtomicBool>>,
     selected_session: Option<(crate::settings::SavedSession, Arc<Traffic>, Option<crate::device::InstallationSigner>)>,
+    takeover: bool,
 ) -> Result<(), StateError> {
     if !address.ip().is_loopback() {
         return Err("this client proxy accepts a loopback bind address".into());
@@ -786,6 +800,28 @@ pub(crate) fn serve_inner(
     let listener = TcpListener::bind(address)?;
     listener.set_nonblocking(true)?;
     let devices = Devices::with_signer(api.clone(), settings, signer)?;
+    if selected_session.is_some() {
+        let mut authorization = Err("no authenticated route available".into());
+        for endpoint in &endpoints {
+            authorization = api.call(&endpoint.url, Method::GET, "/v1/auth/info", Some(&endpoint.session.token), None, None)
+                .and_then(|info| {
+                    if info["device_leases"] == true || info["installation_leases"] == true
+                        || endpoint.session.token.starts_with("gs_") || endpoint.session.token.starts_with("gp_")
+                    {
+                        devices.claim_for_route(&endpoint.url, &endpoint.session, takeover, info["installation_leases"] == true)?;
+                    }
+                    Ok(())
+                });
+            if authorization.is_ok()
+                || authorization.as_ref().is_err_and(|error| {
+                    error.is::<crate::DeviceAccessError>() || !garlic_client_logic::retry_allowed(Some(&error.to_string()))
+                })
+            {
+                break;
+            }
+        }
+        authorization?;
+    }
     let proxy = Arc::new(Proxy {
         #[cfg(feature = "alpha")]
         legacy_extensions: selected_session.is_none(),
@@ -805,6 +841,8 @@ pub(crate) fn serve_inner(
         lifetime: Duration::from_secs(24 * 3600),
         cooldown: Duration::from_millis(cfg.cooldown_ms),
         stop,
+        managed_subscription: selected_session.is_some(),
+        device_failure: Mutex::new(None),
         tunnel_ready,
         active: 0.into(),
         address: listener.local_addr()?,
@@ -826,7 +864,9 @@ pub(crate) fn serve_inner(
             if crate::journal::enabled() {
                 crate::journal::connection("snapshot", renew.metrics.snapshot(&renew.traffic));
             }
-            renew.devices.maintain();
+            if let Some(error) = renew.devices.maintain() {
+                renew.stop_for_device_authorization(error);
+            }
         }
     });
     println!("Garlic CONNECT/SOCKS5 proxy listening on {}", proxy.address);
@@ -868,5 +908,8 @@ pub(crate) fn serve_inner(
     let _ = tx.send(());
     let _ = manager.join();
     proxy.devices.release();
+    if let Some(error) = *proxy.device_failure.lock().unwrap() {
+        return Err(error.into());
+    }
     Ok(())
 }

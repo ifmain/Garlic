@@ -320,6 +320,13 @@ impl Api {
             return Err("Garlic API response exceeded size limit".into());
         }
         if !status.is_success() {
+            if path.starts_with("/v1/auth/device/") || device.is_some()
+                || (path == "/v1/auth/info" && bearer.is_some_and(|key| key.starts_with("gp_")))
+            {
+                if let Some(error) = crate::DeviceAccessError::from_response(status.as_u16(), &bytes) {
+                    return Err(error.into());
+                }
+            }
             let value = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
             let detail = value["error"]
                 .as_str()

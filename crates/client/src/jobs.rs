@@ -284,7 +284,7 @@ fn submit(
         }
         std::thread::sleep(interval.min(deadline.saturating_sub(start.elapsed())));
         if queue.device.is_some() && maintained.elapsed() >= Duration::from_secs(10) {
-            queue.devices.maintain();
+            let _ = queue.devices.maintain();
             maintained = Instant::now();
         }
         match queue.record(id) {

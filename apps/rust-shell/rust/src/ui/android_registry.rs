@@ -181,6 +181,7 @@ impl Login {
         ui: &mut Ui,
         p: Palette,
         directory: Option<&PathBuf>,
+        clipboard: Option<&str>,
     ) -> Result<bool, &'static str> {
         let directory = directory.map(PathBuf::as_path);
         let origins = self
@@ -209,6 +210,14 @@ impl Login {
         );
         ui.add_space(8.0);
         label(ui, "Ключ подписки", 14.0, p.text, true);
+        if let Some(text) = clipboard {
+            let text = text.trim();
+            if text.is_empty() || text.len() > 1024 || text.chars().any(char::is_whitespace) {
+                label(ui, "В буфере обмена нет ключа подписки.", 14.0, p.muted, false);
+            } else {
+                self.key = text.to_owned();
+            }
+        }
         super::registry::input(
             ui,
             p,
@@ -241,7 +250,7 @@ impl Login {
 impl Access {
     pub(super) fn tunnel_login(&self) -> Option<(&str,&str)> {Some((self.origin.as_str(),self.key.as_deref()?))}
     pub(super) fn can_manage(&self) -> bool {
-        self.key.is_some()
+        self.key.as_deref().is_some_and(|key| !key.starts_with("gp_"))
     }
 
     pub(super) fn request(
@@ -322,7 +331,24 @@ impl Access {
             let response = req
                 .send()
                 .map_err(|_| "Проверьте подключение и сертификат сервера.")?;
-            match response.status().as_u16() {
+            let status = response.status().as_u16();
+            if read_only && matches!(status, 403 | 409)
+                && matches!(path, "/v1/subscription/pair/approve" | "/v1/subscription/device/view" | "/v1/subscription/me")
+            {
+                let mut body = Vec::new();
+                if response.take(4097).read_to_end(&mut body).is_ok()
+                    && garlic_internal_network::DeviceAccessError::from_response(status, &body)
+                        == Some(garlic_internal_network::DeviceAccessError::NotAuthorized)
+                {
+                    return Err(DEVICE_SIGN_IN_REQUIRED);
+                }
+                return Err(if path == "/v1/subscription/pair/approve" {
+                    "Не удалось подтвердить привязку. Проверьте число свободных слотов."
+                } else {
+                    "Сервер отклонил вход в подписку."
+                });
+            }
+            match status {
                 200 => Ok(response),
                 401 | 403 if self.key.is_none() => {
                     Err("Подтвердите QR-код на устройстве с доступом к подписке.")
@@ -394,15 +420,12 @@ impl Access {
         } else {
             let (proof, _) = super::pairing_qr::android_proof(
                 app,
-                "garlic:view:v1:",
-                b"Garlic subscription view v1\0",
+                "garlic:device-login:v1:",
+                b"Garlic device login v1\0",
             )?;
             let model = super::android_identity::model_name(app);
             let tagged = format!("{}~{}", proof, model);
-            match call("/v1/subscription/device/view", Some(serde_json::json!({"proof":tagged}))) {
-                Err("Подтвердите QR-код на устройстве с доступом к подписке.") => call("/v1/subscription/device/view",Some(serde_json::json!({"proof":proof}))),
-                result => result,
-            }
+            call("/v1/subscription/device/view", Some(serde_json::json!({"proof":tagged, "login":true})))
         };
         let response = match response {
             Ok(value) => value,
@@ -419,12 +442,7 @@ impl Access {
         }
         let mut live: Value = serde_json::from_slice(&data)
             .map_err(|_| "Сервер вернул неизвестный формат подписки.")?;
-        if read_only && live["id"].is_string() {
-            if let Some((key, directory)) = self.key.as_deref().zip(self.ca.as_deref().and_then(Path::parent)) {
-                let _ = garlic_internal_network::save_mobile_session(directory, self.origin.as_str(), key);
-            }
-        }
-        if read_only && self.key.is_some() && live["id"].is_string() {
+        if read_only && self.can_manage() && live["id"].is_string() {
             let model = super::android_identity::model_name(app);
             let current = live["devices"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == id));
             if live["devices"].is_array() && current.is_none_or(|row| row["name"] != model) {
@@ -439,6 +457,17 @@ impl Access {
                 let mut updated=Vec::new();
                 call("/v1/subscription/me",None)?.take(4_194_305).read_to_end(&mut updated).map_err(|_|"Не удалось прочитать подписку.")?;
                 live=serde_json::from_slice(&updated).map_err(|_|"Сервер вернул неизвестный формат подписки.")?;
+            }
+        }
+        if read_only && live["id"].is_string() {
+            if self.key.is_none() {
+                let key = live["device_session"].as_str().filter(|key| key.starts_with("gp_") && key.len() <= 128)
+                    .ok_or("Сервер не выдал сессию для устройства. Обновите координатор Garlic.")?;
+                let directory = self.ca.as_deref().and_then(Path::parent).ok_or("Хранилище входа недоступно.")?;
+                garlic_internal_network::save_mobile_session(directory, self.origin.as_str(), key)
+                    .map_err(|_| "Не удалось сохранить вход этого устройства.")?;
+            } else if let Some((key, directory)) = self.key.as_deref().zip(self.ca.as_deref().and_then(Path::parent)) {
+                let _ = garlic_internal_network::save_mobile_session(directory, self.origin.as_str(), key);
             }
         }
         if let Some(cloud) = cloud {
@@ -477,6 +506,21 @@ impl Demo {
 }
 
 impl Login {
+    pub(super) fn apply_device_session(&mut self, token: String) {
+        if let Some(access) = &mut self.session {
+            access.key = Some(token);
+        }
+    }
+
+    pub(super) fn reenter(&mut self) {
+        if let Some(session) = self.session.take() {
+            self.origin = session.origin.to_string();
+        }
+        self.key.clear();
+        self.saved_origins = Some(Vec::new());
+        self.auto_resume = AutoResume::Done;
+    }
+
     pub(super) fn reset_after_profile_change(&mut self) {
         *self = Self { auto_resume: AutoResume::Done, ..Self::default() };
     }

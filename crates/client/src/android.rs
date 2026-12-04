@@ -340,6 +340,7 @@ pub fn save_mobile_session(files: &Path, origin: &str, key: &str) -> Result<(), 
 pub fn run_mobile_garlic(
     fd: i32, files: &Path, origins: &[&str], ingress: bool, key: &str, device_id: &str, pem: &[u8],
     stop: &AtomicBool, ready: &AtomicBool, event: &(dyn Fn(&str) + Sync), signer: crate::device::InstallationSigner,
+    takeover: bool,
 ) -> Result<(), StateError> {
     let endpoints = origins.iter().map(|origin| crate::settings::origin(origin)).collect::<Result<Vec<_>, _>>()?;
     if endpoints.is_empty() || endpoints.iter().any(|url| !url.starts_with("https://")) {
@@ -367,7 +368,7 @@ pub fn run_mobile_garlic(
     let traffic = Arc::new(crate::metrics::Traffic::default());
     let transport_traffic = traffic.clone();
     let worker = thread::Builder::new().name("garlic-mobile-proxy".into()).spawn(move || {
-        proxy::serve_inner(&settings, &cfg, api, "127.0.0.1:0".parse()?, proxy_stop, Some(tx), None, Some((session, transport_traffic, Some(signer))))
+        proxy::serve_inner(&settings, &cfg, api, "127.0.0.1:0".parse()?, proxy_stop, Some(tx), None, Some((session, transport_traffic, Some(signer))), takeover)
     })?;
     let result = (|| -> Result<(), StateError> {
         let address = rx.recv_timeout(Duration::from_secs(10))?;

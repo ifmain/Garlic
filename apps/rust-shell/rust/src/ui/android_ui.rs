@@ -114,7 +114,24 @@ impl Demo {
     pub(super) fn mobile_status(&self) -> i32 {
         self.vpn_activity(|env,a|env.call_method(a,"tunnelStatus","()I",&[])?.i()).unwrap_or(-1)
     }
-    pub(super) fn toggle_mobile(&mut self) -> bool {
+    pub(super) fn reenter_android_subscription(&mut self) {
+        let _ = self.vpn_activity(|env, activity| {
+            env.call_method(activity, "acknowledgeAuthorization", "()V", &[])?.v()
+        });
+        self.mobile_login.reenter();
+        self.registry = registry::RegistryView::Idle;
+        self.navigate(Page::Subscription);
+    }
+
+    pub(super) fn clipboard_text(&self) -> Option<String> {
+        self.vpn_activity(|env, activity| {
+            let value = env.call_method(activity, "clipboardText", "()Ljava/lang/String;", &[])?.l()?;
+            if value.is_null() { return Ok(None); }
+            let text: String = env.get_string(&jni::objects::JString::from(value))?.into();
+            Ok(Some(text))
+        }).ok().flatten()
+    }
+    pub(super) fn toggle_mobile(&mut self, takeover: bool) -> bool {
         let status=self.mobile_status();
         let result=if status>0 {
             self.vpn_activity(|env,a| env.call_method(a,"disconnectTunnel","()V",&[])?.v())
@@ -164,7 +181,7 @@ impl Demo {
             self.vpn_activity(|env,a|{
                 let origin=env.new_string(origin)?;
                 let key=env.new_string(key)?;
-                let mode=env.new_string(mode)?;
+                let mode=env.new_string(if takeover { format!("takeover-{mode}") } else { mode.to_owned() })?;
                 env.call_method(a,"connectTunnel","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
                     &[JValue::Object(&origin),JValue::Object(&key),JValue::Object(&mode)])?.v()
             })

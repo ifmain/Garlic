@@ -57,6 +57,7 @@ pub fn route(origin: &str, via: &str) -> Value {
 pub fn reason(message: &str) -> &'static str {
     let text = message.to_ascii_lowercase();
     for (needle, label) in [
+        ("device_not_authorized", "device_not_authorized"),
         ("open_unavailable", "open_unavailable"), ("destination refused", "destination_connect_failed"),
         ("only one usage of each socket address", "proxy_port_in_use"), ("os error 10048", "proxy_port_in_use"),
         ("no authenticated trusttunnel route", "no_eligible_route"), ("under maintenance", "maintenance"),

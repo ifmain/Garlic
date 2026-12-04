@@ -43,7 +43,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
     id: JString,
     dir: JString,
     mode: JString,
-) -> jboolean {
+) -> jint {
     let run = || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let origin: String = env.get_string(&origin)?.into();
         let key: String = env.get_string(&key)?.into();
@@ -63,7 +63,9 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
             Err(error) => return Err(error.into()),
         };
         let mode: String = env.get_string(&mode)?.into();
-        let protocol = match mode.as_str() {
+        let takeover = mode.starts_with("takeover-");
+        let mode = mode.strip_prefix("takeover-").unwrap_or(&mode);
+        let protocol = match mode {
             "garlic" | "garlic-ru" => "Garlic",
             "trust" | "trust-ru" => "TrustTunnel",
             "dev" => "Dev Connection",
@@ -83,14 +85,14 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
                 if logged.is_err() { let _ = env.exception_clear(); }
             }
         };
-        let origin = if matches!(mode.as_str(), "garlic" | "garlic-ru" | "trust")
+        let origin = if matches!(mode, "garlic" | "garlic-ru" | "trust")
             && !(mode=="trust" && files.join(garlic_internal_network::ANDROID_RESERVE_APPROVAL_FILE).is_file()) {
             record("Проверка доступности координатора");
             crate::control_route::reachable(&origin, &ca, |url| garlic_internal_network::maintenance::origin_available(url,&maintenance)).unwrap_or(origin)
         } else { origin };
         if STOP.load(Ordering::Acquire) { return Ok(()); }
         let signer = crate::ui::android_identity::lease_signer(env.get_java_vm()?);
-        if matches!(mode.as_str(),"garlic"|"trust"|"garlic-ru") {
+        if matches!(mode,"garlic"|"trust"|"garlic-ru") {
             let route=format!("{} · {}",if mode=="trust" {"TrustTunnel"} else {"Garlic"},origin);
             record(&route);
             let route=env.new_string(route)?;
@@ -109,7 +111,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
             origins.retain(|url| garlic_internal_network::maintenance::origin_available(url, &maintenance));
             if origins.is_empty() { return Err("route under maintenance".into()); }
             record("Запуск транспорта Garlic");
-            return garlic_internal_network::run_mobile_garlic(fd, files, &origins, ingress, &key, &id, &ca, &STOP, &READY, &record, signer).inspect_err(|_| record("Транспорт Garlic не завершил подключение или потерял канал"));
+            return garlic_internal_network::run_mobile_garlic(fd, files, &origins, ingress, &key, &id, &ca, &STOP, &READY, &record, signer, takeover).inspect_err(|_| record("Транспорт Garlic не завершил подключение или потерял канал"));
         }
         let ingress = mode == "trust-ru";
         let reserve_only = mode == "dev";
@@ -140,7 +142,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
         let allow_retry = mode == "trust" && reserve.is_none();
         let initial = garlic_internal_network::run_mobile_route(
             fd, &origin, &key, &ca, &id, &STOP, &READY, reserve, ingress, reserve_only, &maintenance, &record,
-            Some(signer.clone()),
+            Some(signer.clone()), takeover,
         );
         let unreachable = initial.as_ref().err().is_some_and(|error| {
             garlic_internal_network::trusttunnel_transport_unavailable(error.as_ref())
@@ -156,7 +158,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
                 let route=env.new_string(format!("TrustTunnel · {alternate}"))?;
                 env.set_field(&service,"route","Ljava/lang/String;",JValue::Object(&route))?;
                 return garlic_internal_network::run_mobile_route(fd,alternate,&key,&ca,&id,&STOP,&READY,
-                    None,false,false,&maintenance,&record,Some(signer));
+                    None,false,false,&maintenance,&record,Some(signer),takeover);
             }
         }
         initial
@@ -168,5 +170,13 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
     }
     garlic_internal_network::finish_connection_journal(matches!(&result, Ok(Ok(()))));
     READY.store(false, Ordering::Release);
-    matches!(result, Ok(Ok(()))) as jboolean
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(error)) => match error.downcast_ref::<garlic_internal_network::DeviceAccessError>() {
+            Some(garlic_internal_network::DeviceAccessError::NotAuthorized) => -2,
+            Some(garlic_internal_network::DeviceAccessError::InUse) => -3,
+            None => -1,
+        },
+        _ => -1,
+    }
 }

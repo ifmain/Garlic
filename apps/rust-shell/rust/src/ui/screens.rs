@@ -199,18 +199,39 @@ impl Demo {
             };
             #[cfg(windows)]
             let title=self.connection.status();
+            #[cfg(windows)]
+            let reauthorize = self.connection.authorization_required;
+            #[cfg(target_os = "android")]
+            let status = self.mobile_status();
+            #[cfg(target_os = "android")]
+            let reauthorize = self.mobile_login.session.is_some() && (status == -2
+                || matches!(self.registry, registry::RegistryView::Failed(DEVICE_SIGN_IN_REQUIRED)));
+            #[cfg(not(any(windows, target_os = "android")))]
+            let reauthorize = false;
+            #[cfg(windows)]
+            let switch_device = self.connection.device_in_use && !self.connection.running();
+            #[cfg(target_os = "android")]
+            let switch_device = status == -3 && self.mobile_login.session.is_some();
+            #[cfg(not(any(windows, target_os = "android")))]
+            let switch_device = false;
             #[cfg(target_os="android")]
-            let title=match self.mobile_status(){1=>"Разрешение Android",2=>"Подключение…",3=>"VPN подключён",4=>"Отключение…",-1=>"Сбой подключения",_=>"VPN отключён"};
+            let title = if reauthorize { "Устройство не авторизовано" } else {
+                match status {1=>"Разрешение Android",2=>"Подключение…",3=>"VPN подключён",4=>"Отключение…",-1=>"Сбой подключения",-3=>"Подписка используется на другом устройстве",_=>"VPN отключён"}
+            };
             label(ui, title, if compact { 32.0 } else { 28.0 }, p.text, true);
             #[cfg(target_os = "android")]
-            let mobile_action = self.mobile_login.primary_action(self.mobile_status() > 0);
+            let mobile_action = self.mobile_login.primary_action(status > 0);
             #[cfg(target_os = "android")]
             let restoring = mobile_action == super::startup_action::Action::Wait;
             #[cfg(not(target_os = "android"))]
             let restoring = false;
             label(
                 ui,
-                if restoring {
+                if reauthorize {
+                    "Требуется повторный вход в подписку.".into()
+                } else if switch_device {
+                    "При переключении прежнее подключение завершится.".into()
+                } else if restoring {
                     "Восстанавливаем вход…".into()
                 } else if connected {
                     self.route_details()
@@ -241,9 +262,12 @@ impl Demo {
             } else {
                 ui.available_width().min(174.0)
             };
+            let action = if reauthorize { "Войти заново" } else if switch_device {
+                "Переключить на это устройство"
+            } else { action };
             let response = ui
                 .add_enabled(
-                    action_enabled,
+                    reauthorize || switch_device || action_enabled,
                     Button::new(RichText::new(action).strong().color(p.on_accent))
                         .fill(p.accent)
                         .stroke(Stroke::NONE)
@@ -260,7 +284,18 @@ impl Demo {
                 }
             }
             if response.clicked() {
-                self.command("connect", "", &[]);
+                if reauthorize {
+                    #[cfg(target_os = "android")]
+                    self.reenter_android_subscription();
+                    #[cfg(windows)]
+                    {
+                        self.connection.authorization_required = false;
+                        self.navigate(Page::Subscription);
+                        self.registry = registry::RegistryView::Failed(DEVICE_SIGN_IN_REQUIRED);
+                    }
+                } else {
+                    self.command("connect", if switch_device { "takeover" } else { "" }, &[]);
+                }
             }
             ui.add_space(14.0);
         });

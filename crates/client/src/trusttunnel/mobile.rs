@@ -1,5 +1,21 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+async fn check_device_reply(mut reply: reqwest::Response) -> Result<reqwest::Response, StateError> {
+    let Err(http_error) = reply.error_for_status_ref() else { return Ok(reply); };
+    let status = reply.status().as_u16();
+    if matches!(status, 403 | 409) {
+        let mut body = Vec::new();
+        while let Ok(Some(chunk)) = reply.chunk().await {
+            if body.len() + chunk.len() > 4096 { break; }
+            body.extend_from_slice(&chunk);
+            if let Some(error) = crate::DeviceAccessError::from_response(status, &body) {
+                return Err(error.into());
+            }
+        }
+    }
+    Err(http_error.into())
+}
 async fn confirm_reserve(reserve: &AndroidHttpsReserve, event: &(dyn Fn(&str) + Sync)) -> Result<(), StateError> {
     reserve.confirm().await.inspect_err(|error| {
         let message = match error.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
@@ -59,7 +75,7 @@ pub fn run_routed_with_events(
     maintenance: &[String],
     event: &(dyn Fn(&str) + Sync),
 ) -> Result<(), StateError> {
-    run_mobile_route(fd, origin, key, pem, device, stop, ready, reserve, ingress, false, maintenance, event, None)
+    run_mobile_route(fd, origin, key, pem, device, stop, ready, reserve, ingress, false, maintenance, event, None, false)
 }
 
 pub fn run_mobile_route(
@@ -67,6 +83,7 @@ pub fn run_mobile_route(
     stop: &AtomicBool, ready: &AtomicBool, reserve: Option<AndroidHttpsReserve>,
     ingress: bool, reserve_only: bool, maintenance: &[String], event: &(dyn Fn(&str) + Sync),
     signer: Option<crate::device::InstallationSigner>,
+    takeover: bool,
 ) -> Result<(), StateError> {
     let ordinary_origin = crate::settings::origin(origin)?;
     if !reserve_only && !crate::maintenance::origin_available(&ordinary_origin, maintenance) {
@@ -120,7 +137,7 @@ pub fn run_mobile_route(
         let mut started = std::time::Instant::now();
         let ordinary = async {
             event(stage);
-            let bound = if key.starts_with("gs_") {
+            let bound = if key.starts_with("gs_") || key.starts_with("gp_") {
                 true
             } else if signer.is_some() {
                 let info = client.get(url.join("/v1/auth/info")?).bearer_auth(key)
@@ -129,13 +146,14 @@ pub fn run_mobile_route(
             } else {
                 false
             };
-            let mut request = json!({"device_id":device,"takeover":false});
+            let mut request = json!({"device_id":device,"takeover":takeover});
             if bound {
                 let signer = signer.as_ref().ok_or("the device signing key is unavailable")?;
                 request["installation_proof"] = json!(signer()?);
             }
-            let lease=client.post(url.join("/v1/auth/device/claim")?).bearer_auth(key)
-                .json(&request).send().await?.error_for_status()?.json::<Value>().await?;
+            let reply = client.post(url.join("/v1/auth/device/claim")?).bearer_auth(key)
+                .json(&request).send().await?;
+            let lease = check_device_reply(reply).await?.json::<Value>().await?;
             let token=lease["token"].as_str().ok_or("invalid device lease")?.to_owned();
             if bound && !token.starts_with("gd_") {
                 return Err("the server did not issue an installation-bound lease".into());
@@ -193,7 +211,12 @@ pub fn run_mobile_route(
                         "stage":stage_code,"duration_ms":started.elapsed().as_millis() as u64,
                         "success":false,"code":crate::journal::reason(&error.to_string()),
                     }));
-                    let reason = if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+                    let reason = if let Some(reason) = error.downcast_ref::<crate::DeviceAccessError>() {
+                        match reason {
+                            crate::DeviceAccessError::NotAuthorized => "устройство не авторизовано",
+                            crate::DeviceAccessError::InUse => "подписка используется на другом устройстве",
+                        }.into()
+                    } else if let Some(http) = error.downcast_ref::<reqwest::Error>() {
                         if let Some(code) = http.status() { format!("HTTP {}",code.as_u16()) }
                         else if http.is_timeout() { "тайм-аут запроса".into() }
                         else if http.is_connect() { "ошибка сетевого соединения или TLS".into() }
@@ -226,6 +249,7 @@ pub fn run_mobile_route(
         let mut last_renew=std::time::Instant::now();
         let mut renew=tokio::time::interval(Duration::from_secs(10));
         let mut samples=tokio::time::interval(Duration::from_secs(10));
+        let mut authorization_error = None;
         while tunnel.active() && !server.is_finished() && !stop.load(Ordering::Acquire) {
             tokio::select! {
                 _=samples.tick()=>{
@@ -240,6 +264,8 @@ pub fn run_mobile_route(
                         Ok(r) if r.status().is_success()=>last_renew=std::time::Instant::now(),
                         Ok(r) if matches!(r.status().as_u16(),401|403|409)=>{
                             event(&format!("Продление доступа устройства — HTTP {}",r.status().as_u16()));
+                            authorization_error = check_device_reply(r).await.err()
+                                .filter(|error| error.is::<crate::DeviceAccessError>());
                             break;
                         }
                         _ if last_renew.elapsed() >= Duration::from_secs(55)=>{
@@ -256,6 +282,7 @@ pub fn run_mobile_route(
         crate::tunnel::android_meter::set_update_proxy_port(0);
         server.abort();
         tunnel.shutdown()?;
+        if let Some(error) = authorization_error { return Err(error); }
         if !stop.load(Ordering::Acquire){return Err("TrustTunnel session ended".into())}
         Ok(())
         }.await;

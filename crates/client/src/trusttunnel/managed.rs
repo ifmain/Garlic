@@ -25,6 +25,7 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
     }
     let mut chosen = None;
     let mut ordinary_blocked = false;
+    let takeover = std::env::var("GARLIC_TAKEOVER_DEVICE").as_deref() == Ok("1");
     for (i, origin) in cfg.storage_urls.iter().enumerate() {
         // A node must pass all checks on its own; never reuse another node's lease or CA.
         let try_origin = || -> Result<Arc<Endpoint>, StateError> {
@@ -33,7 +34,7 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
                 .ok_or("missing or expired TrustTunnel session")?;
             let started = std::time::Instant::now();
             let lease = api.call(origin, reqwest::Method::GET, "/v1/auth/info", Some(&session.token), None, None)
-                .and_then(|info| devices.claim_for_route(origin, session, false, info["installation_leases"] == true));
+                .and_then(|info| devices.claim_for_route(origin, session, takeover, info["installation_leases"] == true));
             crate::journal::phase("device_access", started, &lease);
             let lease = lease?;
             let url = url::Url::parse(origin)?;
@@ -77,6 +78,9 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
                 break;
             }
             Err(error) => {
+                if error.is::<crate::DeviceAccessError>() {
+                    return Err(error);
+                }
                 // Reachable denial, invalid trust, or indeterminate policy is
                 // not authorization to go around that ordinary route.
                 ordinary_blocked |= !garlic_trusttunnel::transport_unavailable(error.as_ref())
@@ -135,6 +139,7 @@ fn serve_desktop(rt: tokio::runtime::Runtime, routes: Routes, host: String, star
         let mut announced=false;
         let mut renewal=tokio::time::interval(Duration::from_secs(8));
         let mut samples=tokio::time::interval(Duration::from_secs(10));
+        let mut authorization = None;
         while !stop.load(Ordering::Acquire) && !task.is_finished() && adapter.as_ref().is_none_or(|a| a.active()) {
             if !announced && ready.load(Ordering::Acquire) {
                 println!("{}",json!({"state":"ready","host":host,"proxy":addr,"route":startup_route}));
@@ -145,13 +150,17 @@ fn serve_desktop(rt: tokio::runtime::Runtime, routes: Routes, host: String, star
                     crate::journal::connection("snapshot", routes.metrics.snapshot(&routes.traffic));
                 }
                 _=renewal.tick(), if devices.is_some()=>{
-                    if let Some(devices)=devices.clone() { tokio::task::spawn_blocking(move || devices.maintain()).await?; }
+                    if let Some(devices) = devices.clone() {
+                        authorization = tokio::task::spawn_blocking(move || devices.maintain()).await?;
+                        if authorization.is_some() { break; }
+                    }
                 }
                 _=sleep(Duration::from_millis(100))=>{}
             }
         }
         task.abort();
         if let Some(adapter)=adapter {adapter.shutdown()?;}
+        if let Some(error) = authorization { return Err(error.into()); }
         if !stop.load(Ordering::Acquire) {return Err("TrustTunnel unexpectedly stopped".into())}
         Ok(json!({"state":"stopped"}))
     })

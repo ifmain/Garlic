@@ -3,6 +3,7 @@ mod pairing;
 mod android;
 mod api;
 mod device;
+pub use device::DeviceAccessError;
 #[cfg(target_os = "android")]
 pub use device::InstallationSigner;
 mod jobs;
@@ -62,6 +63,13 @@ pub fn run(args: &[&str]) -> Result<Value, StateError> {
             journal::begin(path.into(), &version, protocol, scope);
             let result = run_inner(args);
             if let Err(error) = &result {
+                if let Some(error) = error.downcast_ref::<DeviceAccessError>() {
+                    let code = match error {
+                        DeviceAccessError::NotAuthorized => "device_not_authorized",
+                        DeviceAccessError::InUse => "device_in_use",
+                    };
+                    println!("{}", json!({"state":"error","code":code}));
+                }
                 journal::connection("proxy_error", json!({"code":journal::reason(&error.to_string())}));
             }
             journal::finish(result.is_ok());

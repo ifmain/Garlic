@@ -340,6 +340,7 @@ impl SavedSession {
         let user_id = key
             .strip_prefix("gu_")
             .or_else(|| key.strip_prefix("gs_"))
+            .or_else(|| key.strip_prefix("gp_"))
             .and_then(|value| value.split_once('_'))
             .filter(|(user, _)| user.len() == 32)
             .and_then(|(user, _)| Uuid::parse_str(user).ok())

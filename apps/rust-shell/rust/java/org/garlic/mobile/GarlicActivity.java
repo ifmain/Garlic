@@ -78,8 +78,9 @@ public class GarlicActivity extends NativeActivity {
     int updateProxyPort() { return phase == 3 ? updateProxyPort : 0; }
     public void connectTunnel(String origin, String key, String mode) {
         runOnUiThread(() -> {
-            if (phase != 0 && phase != -1) return;
-            actualOrigin = mode.equals("dev") ? "Dev Connection · резерв HTTPS" : (mode.startsWith("trust") ? "TrustTunnel" : "Garlic") + " · " + (mode.endsWith("-ru") ? "T1/T2" : origin);
+            if (phase != 0 && phase != -1 && phase != -3) return;
+            String protocol = mode.startsWith("takeover-") ? mode.substring(9) : mode;
+            actualOrigin = protocol.equals("dev") ? "Dev Connection · резерв HTTPS" : (protocol.startsWith("trust") ? "TrustTunnel" : "Garlic") + " · " + (protocol.endsWith("-ru") ? "T1/T2" : origin);
             pending = new String[]{origin, key, mode};
             phase = 1; starting = true;
             try {
@@ -196,18 +197,26 @@ public class GarlicActivity extends NativeActivity {
             .setTitle("Сканировать QR-код")
             .setItems(new String[]{"Камера", "Выбрать фото"}, (dialog, option) -> {
                 Intent intent = option == 0
-                    ? new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                    ? new Intent(this, PairingScanner.class)
                     : new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*");
                 try {
                     startActivityForResult(intent, option == 0 ? REQUEST_PAIR_CAMERA : REQUEST_PAIR_PHOTO);
                 } catch (android.content.ActivityNotFoundException error) {
-                    scanMessage("Не удалось открыть приложение для сканирования.");
+                    scanMessage("Не удалось выбрать изображение с QR-кодом.");
                 }
             }).show());
     }
 
     public String takePairingScan() {
         return pairingScan.getAndSet(null);
+    }
+
+    public String clipboardText() {
+        android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
+        android.content.ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) return null;
+        CharSequence value = clip.getItemAt(0).getText();
+        return value != null && value.length() <= 4096 ? value.toString() : null;
     }
 
     private void scanMessage(String message) {
@@ -230,10 +239,9 @@ public class GarlicActivity extends NativeActivity {
         }
     }
 
-    private void decodePairingScan(int request, Intent data) {
+    private void decodePairingPhoto(Uri uri) {
         try {
-            android.graphics.Bitmap image = request == REQUEST_PAIR_PHOTO ? pairingPhoto(data.getData())
-                : data.getExtras() != null ? (android.graphics.Bitmap)data.getExtras().get("data") : null;
+            android.graphics.Bitmap image = pairingPhoto(uri);
             if (image == null || image.getWidth() > 2000 || image.getHeight() > 2000)
                 throw new IllegalArgumentException();
             int width = image.getWidth(), height = image.getHeight();
@@ -241,9 +249,8 @@ public class GarlicActivity extends NativeActivity {
             image.getPixels(pixels, 0, width, 0, 0, width, height);
             com.google.zxing.BinaryBitmap bitmap = new com.google.zxing.BinaryBitmap(
                 new com.google.zxing.common.HybridBinarizer(new com.google.zxing.RGBLuminanceSource(width, height, pixels)));
-            String code = new com.google.zxing.qrcode.QRCodeReader().decode(bitmap,
-                java.util.Collections.singletonMap(com.google.zxing.DecodeHintType.TRY_HARDER, Boolean.TRUE)).getText().trim();
-            if (!code.startsWith("garlic:pair:v1:") || code.length() > 256)
+            String code = PairingScanner.decode(bitmap);
+            if (code == null)
                 throw new IllegalArgumentException();
             pairingScan.set(code);
         } catch (Exception error) {
@@ -253,9 +260,13 @@ public class GarlicActivity extends NativeActivity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == REQUEST_PAIR_CAMERA || request == REQUEST_PAIR_PHOTO) {
+        if (request == REQUEST_PAIR_CAMERA) {
+            if (result == Activity.RESULT_OK && data != null) pairingScan.set(data.getStringExtra(PairingScanner.CODE));
+            return;
+        }
+        if (request == REQUEST_PAIR_PHOTO) {
             if (result == Activity.RESULT_OK && data != null)
-                new Thread(() -> decodePairingScan(request, data), "Garlic QR decoder").start();
+                new Thread(() -> decodePairingPhoto(data.getData()), "Garlic QR decoder").start();
             return;
         }
         if (request == 8217) {
@@ -343,6 +354,9 @@ public class GarlicActivity extends NativeActivity {
     String installedVersion() { return installedVersion; }
     public String updateBanner() { return GarlicUpdate.banner(this); }
     public int tunnelStatus() {return phase;}
+    public void acknowledgeAuthorization() {
+        runOnUiThread(() -> command(GarlicVpn.ACKNOWLEDGE_AUTHORIZATION));
+    }
     public void disconnectTunnel() {
         runOnUiThread(() -> {
             pending = null; starting = false; command(GarlicVpn.STOP);
