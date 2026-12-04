@@ -4,7 +4,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use http_body_util::Empty;
 use hyper::{client::conn::http2, header, http::uri::Authority, Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::{io, sync::Arc, time::Duration};
 use tokio::{net::TcpStream, task::AbortHandle, time::timeout};
 
@@ -98,7 +98,13 @@ impl H2Session {
             if tls.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
                 return Err::<_, Error>("TrustTunnel endpoint did not negotiate h2".into());
             }
-            Ok(http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await?)
+            Ok(http2::Builder::new(TokioExecutor::new())
+                .timer(TokioTimer::new())
+                .keep_alive_interval(Duration::from_secs(8))
+                .keep_alive_timeout(Duration::from_secs(5))
+                .keep_alive_while_idle(true)
+                .handshake(TokioIo::new(tls))
+                .await?)
         })
         .await??;
         let connection = tokio::spawn(connection).abort_handle();

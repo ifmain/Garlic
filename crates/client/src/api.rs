@@ -438,15 +438,19 @@ impl Api {
         let sessions = settings.sessions()?;
         let session = sessions.entries.get(&signed_in).filter(|s| s.expires_at > time())
             .ok_or("no current management session")?;
-        if let Some((path, body)) = action.mutation() {
-            self.call(&endpoint, Method::POST, path, Some(&session.token), None, Some(&body))?;
-        }
-        let mut inventory = self.call(&endpoint, Method::GET, "/v1/infra/services", Some(&session.token), None, None)?;
-        if action.reads_accounts() {
-            inventory["accounts"] = self.call(&endpoint, Method::GET, "/v1/auth/users", Some(&session.token), None, None)?;
-        }
         let mut view = self.call(&signed_in, Method::GET, "/v1/subscription/me", Some(&session.token), None, None)?;
         crate::maintenance::remember(settings, &signed_in, &view)?;
+        let changed = action.mutation().map(|(path, body)| {
+            self.call(&endpoint, Method::POST, path, Some(&session.token), None, Some(&body))
+        }).transpose()?;
+        let mut inventory = if action.reads_accounts() {
+            match changed {
+                None => json!({"accounts": self.call(&endpoint, Method::GET, "/v1/auth/users", Some(&session.token), None, None)?}),
+                Some(result) => json!({"account_change": result}),
+            }
+        } else {
+            self.call(&endpoint, Method::GET, "/v1/infra/services", Some(&session.token), None, None)?
+        };
         view["management_origin"] = json!(signed_in);
         inventory["endpoint"] = json!(endpoint);
         view["inventory"] = inventory;

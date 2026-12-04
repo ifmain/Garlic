@@ -7,13 +7,17 @@ param(
     [string]$WindowsSigningContainer,
     [switch]$SkipCompile,
     [Alias("Prerelease")][switch]$AndroidPrerelease,
-    [switch]$AndroidUpgradeCandidate
+    [switch]$AndroidUpgradeCandidate,
+    [switch]$AndroidAssembleOnly
 )
 
 $ErrorActionPreference = 'Stop'
 if ($AndroidUpgradeCandidate) {
     if ($Platform -ne 'android') { throw 'Upgrade candidate requires -Platform android' }
     $AndroidPrerelease = $true
+}
+if ($AndroidAssembleOnly -and ($Platform -ne 'android' -or !$AndroidPrerelease)) {
+    throw 'Assemble-only mode requires an Android prerelease'
 }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 if (Test-Path (Join-Path $repo '.toolchains/activate.ps1')) { . (Join-Path $repo '.toolchains/activate.ps1') }
@@ -130,7 +134,7 @@ try {
         $signing = @('--ks-key-alias','androiddebugkey','--ks-pass','pass:android','--key-pass','pass:android')
         if ($AndroidPrerelease) {
             $keystore = $env:GARLIC_ANDROID_KEYSTORE
-            if (!$keystore) { throw 'Set GARLIC_ANDROID_KEYSTORE to the release signing key path' }
+            if (!$keystore -and !$AndroidAssembleOnly) { throw 'Set GARLIC_ANDROID_KEYSTORE to the release signing key path' }
             $signing = @('--ks-pass','env:GARLIC_ANDROID_STORE_PASSWORD')
             $packageName = "Garlic-$releaseVersion-alpha-Android.apk"
             [xml]$xml = Get-Content -Raw -LiteralPath $androidManifest
@@ -143,7 +147,9 @@ try {
                 $packageName = "Garlic-$releaseVersion-alpha-Android-Upgrade.apk"
             }
             $xml.DocumentElement.SetAttribute('package',$applicationId)
-            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'61') | Out-Null
+            # Keep the Android numbering used by 0.9.39 (versionCode 61).
+            $versionCode = 22 + ([version]$releaseVersion).Build
+            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,[string]$versionCode) | Out-Null
             $xml.DocumentElement.SetAttribute('versionName',$androidNs,$(if ($AndroidUpgradeCandidate) { $releaseVersion } else { "$releaseVersion-alpha" })) | Out-Null
             $xml.DocumentElement.application.provider.SetAttribute('authorities',$androidNs,($applicationId + '.updates')) | Out-Null
             $xml.DocumentElement.application.SetAttribute('label',$androidNs,$appLabel) | Out-Null
@@ -178,6 +184,11 @@ try {
             }
         } finally { $archive.Dispose() }
         Run (Join-Path $androidTools 'zipalign.exe') @('-P','16','-f','4',$unsigned,$aligned)
+        if ($AndroidAssembleOnly) {
+            $unsignedName = $packageName -replace '\.apk$', '-unsigned.apk'
+            Copy-Item -LiteralPath $aligned -Destination (Join-Path $destination $unsignedName) -Force
+            return
+        }
         $apk = Join-Path $scratch $packageName
         $signer = Join-Path $androidTools 'apksigner.bat'
         Run $signer (@('sign','--ks',$keystore) + $signing + @('--out',$apk,$aligned))

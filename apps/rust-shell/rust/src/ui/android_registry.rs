@@ -349,15 +349,27 @@ impl Access {
                     (operator_node(target.as_str()).is_none() || operator_node(self.origin.as_str()).is_none()) {
                     return Err("Сервер отсутствует в списке узлов Garlic.");
                 }
+                if action.reads_accounts() {
+                    let mut view = call("/v1/subscription/me", None)?.json::<Value>()
+                        .map_err(|_| "Не удалось прочитать подписку администратора.")?;
+                    let status = if let Some((path, body)) = action.mutation() {
+                        let changed = call_at(&target, path, Some(body))?.json::<Value>()
+                            .map_err(|_| "Не удалось прочитать результат управления пользователем.")?;
+                        serde_json::json!({"account_change": changed})
+                    } else {
+                        let accounts = call_at(&target, "/v1/auth/users", None)?.json::<Value>()
+                            .map_err(|_| "Не удалось прочитать список пользователей.")?;
+                        serde_json::json!({"accounts": accounts})
+                    };
+                    view["management_origin"] = serde_json::json!(self.origin.as_str());
+                    view["inventory"] = status;
+                    return serde_json::from_value(view).map_err(|_| "Сервер вернул неизвестный формат подписки.");
+                }
                 if let Some((path, body)) = action.mutation() {
                     call_at(&target, path, Some(body))?;
                 }
                 let mut status = call_at(&target, "/v1/infra/services", None)?.json::<Value>()
                     .map_err(|_| "Не удалось прочитать состояние служб.")?;
-                if action.reads_accounts() {
-                    status["accounts"] = call_at(&target, "/v1/auth/users", None)?.json::<Value>()
-                        .map_err(|_| "Не удалось прочитать список аккаунтов.")?;
-                }
                 status["endpoint"] = serde_json::json!(target.as_str());
                 inventory = Some(status);
             }
@@ -422,6 +434,7 @@ impl Access {
                     Err(error) => {
                         let mut sub: Subscription = serde_json::from_value(live).map_err(|_| "Не удалось прочитать подписку.")?;
                         sub.enrollment_error = Some(error.into());
+                        if sub.manage_servers { sub.management_origin = Some(self.origin.to_string()); }
                         return Ok(sub);
                     }
                 }

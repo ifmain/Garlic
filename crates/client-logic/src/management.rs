@@ -27,6 +27,9 @@ pub enum InfraOperation {
     Maintenance { node: String, enabled: bool },
     Stunnel { profile: String, enabled: bool },
     Accounts,
+    AccountCreate { username: String },
+    AccountRemove { username: String },
+    AccountIssueKey { username: String },
     AccountEnabled { username: String, enabled: bool },
     AccountSubscription { username: String, subscription: String },
 }
@@ -41,13 +44,20 @@ impl InfraOperation {
                 Some(("/v1/infra/stunnel", json!({"profile":profile,"enabled":enabled}))),
             Self::AccountEnabled { username, enabled } =>
                 Some(("/v1/auth/users", json!({"action":if *enabled {"enable"} else {"disable"},"username":username}))),
+            Self::AccountCreate { username } =>
+                Some(("/v1/auth/users", json!({"action":"create","username":username,"role":"client"}))),
+            Self::AccountRemove { username } =>
+                Some(("/v1/auth/users", json!({"action":"remove","username":username}))),
+            Self::AccountIssueKey { username } =>
+                Some(("/v1/auth/users", json!({"action":"issue_key","username":username}))),
             Self::AccountSubscription { username, subscription } =>
                 Some(("/v1/auth/users", json!({"action":"subscription","username":username,"subscription":subscription}))),
         }
     }
 
     pub fn reads_accounts(&self) -> bool {
-        matches!(self, Self::Accounts | Self::AccountEnabled { .. } | Self::AccountSubscription { .. })
+        matches!(self, Self::Accounts | Self::AccountCreate { .. } | Self::AccountRemove { .. }
+            | Self::AccountIssueKey { .. } | Self::AccountEnabled { .. } | Self::AccountSubscription { .. })
     }
 }
 

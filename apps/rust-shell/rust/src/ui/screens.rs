@@ -93,6 +93,8 @@ impl Demo {
             Page::Updates => self.updates(ui),
             Page::Split => self.split(ui),
             Page::Settings => self.settings(ui),
+            #[cfg(any(windows, target_os = "android"))]
+            Page::Users => self.users_page(ui),
         }
     }
 

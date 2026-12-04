@@ -169,7 +169,33 @@ impl Demo {
     pub(super) fn poll_registry(&mut self) {
         if let Some(receiver) = self.infra_update.take() {
             match receiver.try_recv() {
-                Ok(Ok(data)) => self.registry = RegistryView::Ready(data),
+                Ok(Ok(mut data)) => {
+                    if let RegistryView::Ready(previous) = &mut self.registry {
+                        let old = previous.inventory.take().unwrap_or_default();
+                        let new = data.inventory.get_or_insert_with(|| serde_json::json!({}));
+                        if new.get("services").is_none() {
+                            for (name, value) in old.as_object().into_iter().flatten() {
+                                if new.get(name).is_none() { new[name] = value.clone(); }
+                            }
+                        } else if let Some(accounts) = old.get("accounts") {
+                            new["accounts"] = accounts.clone();
+                        }
+                        if let Some(result) = new.as_object_mut().and_then(|object| object.remove("account_change")) {
+                            if let Some(users) = result.get("users") {
+                                new["accounts"] = users.clone();
+                            } else if result["action"] == "create" {
+                                if let (Some(rows), Some(user)) = (new["accounts"].as_array_mut(), result.get("user")) {
+                                    rows.push(user.clone());
+                                }
+                            }
+                            if self.page == Page::Users {
+                                if let Some(key) = result.get("token") { new["issued_account_key"] = key.clone(); }
+                                self.notice = Some("Изменения сохранены.".into());
+                            }
+                        }
+                    }
+                    self.registry = RegistryView::Ready(data);
+                }
                 Ok(Err(message)) => self.notice = Some(message.into()),
                 Err(mpsc::TryRecvError::Disconnected) => self.notice = Some("Сервер не ответил на запрос управления.".into()),
                 Err(mpsc::TryRecvError::Empty) => self.infra_update = Some(receiver),
@@ -194,6 +220,10 @@ impl Demo {
         let RegistryView::Ready(sub) = &self.registry else { return };
         let Some(origin) = sub.management_origin.as_ref().filter(|_| sub.manage_servers) else { return };
         let p = self.palette;
+        if link(ui, p, "profile", Page::Users.title(), "Подписки и доступ пользователей").clicked() {
+            self.navigate(Page::Users);
+            return;
+        }
         let endpoint = sub.inventory.as_ref().and_then(|v| v["endpoint"].as_str()).unwrap_or(origin);
         let mut operation = None;
         ui.add_enabled_ui(self.infra_update.is_none(), |ui| {
@@ -211,6 +241,31 @@ impl Demo {
                     operation = Some((endpoint, InfraOperation::Inspect));
                 }
                 if let Some(inventory) = &sub.inventory {
+                    if let Some(diagnostics) = inventory.get("diagnostics") {
+                        if let Some(rss) = diagnostics["rss_kib"].as_u64() {
+                            label(ui, format!("Память Garlic · {:.1} МиБ", rss as f64 / 1024.0), 14.0, p.text, false);
+                        }
+                        if let Some(load) = diagnostics["load_1m"].as_f64() {
+                            label(ui, format!("Нагрузка за минуту · {load:.2}"), 14.0, p.muted, false);
+                        }
+                        if let Some(stages) = diagnostics["stages"].as_array() {
+                            ui.collapsing("Запросы с запуска службы", |ui| {
+                                for stage in stages.iter().filter(|stage| stage["requests"].as_u64().unwrap_or(0) > 0) {
+                                    let name = match stage["stage"].as_str().unwrap_or_default() {
+                                        "discovery" => "Поиск сервера", "login" => "Вход", "profile" => "Профиль",
+                                        "directory" => "Список узлов", "device_claim" => "Авторизация устройства",
+                                        "device_check" => "Проверка устройства", "device_renew" => "Продление доступа",
+                                        "subscription" => "Подписки", "account_admin" => "Управление пользователями",
+                                        "fleet_admin" => "Управление серверами", "stream_open" => "Каналы",
+                                        "exchange_open" => "Подключения", _ => continue,
+                                    };
+                                    label(ui, format!("{name} · {} запросов · {} ответов 4xx · {} ответов 5xx · {} дольше 1 с",
+                                        stage["requests"], stage["client_errors"], stage["server_errors"], stage["slow"]),
+                                        14.0, p.muted, false);
+                                }
+                            });
+                        }
+                    }
                     if let Some(rows) = inventory["services"].as_array() {
                         for row in rows {
                             let state = match row["state"].as_str() {
@@ -244,45 +299,126 @@ impl Demo {
                     }
                 }
             });
-            ui.collapsing("Управление аккаунтами", |ui| {
-                if button(ui, p, "Обновить список аккаунтов", ButtonKind::Secondary).clicked() {
-                    operation = Some((origin.as_str(), InfraOperation::Accounts));
-                }
-                if let Some(rows) = sub.inventory.as_ref().and_then(|v| v["accounts"].as_array()) {
-                    for row in rows {
-                        let Some(username) = row["username"].as_str() else { continue };
-                        let admin = row["role"] == "admin";
-                        let enabled = row["enabled"] == true;
-                        ui.push_id(username, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                label(ui, username, 15.0, p.text, true);
-                                label(ui, if admin {"Администратор"} else if enabled {"Активен"} else {"Отключён"}, 14.0, p.muted, false);
-                                if !admin && button(ui, p, if enabled {"Отключить"} else {"Включить"}, ButtonKind::Quiet).clicked() {
-                                    self.confirm = Some(Confirm::AccountEnabled {
-                                        origin:origin.clone(), username:username.into(), enabled:!enabled,
-                                    });
-                                }
-                            });
-                            ui.collapsing("Срок подписки", |ui| {
-                                let key = ui.id().with("subscription-expiry");
-                                let mut value = ui.data_mut(|data| data.get_temp::<String>(key))
-                                    .unwrap_or_else(|| row["subscription_expires_utc"].as_str().unwrap_or("unlimited").into());
-                                input(ui, p, TextEdit::singleline(&mut value).hint_text("Дата UTC или unlimited").char_limit(64));
-                                ui.data_mut(|data| data.insert_temp(key, value.clone()));
-                                if !value.trim().is_empty() && button(ui, p, "Сохранить срок", ButtonKind::Secondary).clicked() {
-                                    operation = Some((origin.as_str(), InfraOperation::AccountSubscription {
-                                        username:username.into(), subscription:value.trim().into(),
-                                    }));
-                                }
-                            });
-                        });
-                    }
-                }
-            });
         });
         if let Some((endpoint, action)) = operation {
             let op = Operation::Infra { endpoint:endpoint.into(), origin:origin.clone(), action };
             self.load_registry(ui.ctx(), op);
+        }
+    }
+
+    pub(super) fn clear_account_key(&mut self) {
+        if let RegistryView::Ready(sub) = &mut self.registry {
+            if let Some(inventory) = sub.inventory.as_mut().and_then(Value::as_object_mut) {
+                inventory.remove("issued_account_key");
+            }
+        }
+    }
+
+    pub(super) fn users_page(&mut self, ui: &mut Ui) {
+        if self.flag("signedOut") { return; }
+        if matches!(self.registry, RegistryView::Idle) { self.load_registry(ui.ctx(), Operation::Read); }
+        self.poll_registry();
+        let p = self.palette;
+        let RegistryView::Ready(sub) = &self.registry else {
+            if let RegistryView::Failed(message) = self.registry {
+                label(ui, message, 14.0, p.muted, false);
+                if button(ui, p, "Повторить", ButtonKind::Secondary).clicked() {
+                    self.load_registry(ui.ctx(), Operation::Read);
+                }
+            } else {
+                label(ui, "Проверяем права доступа…", 14.0, p.muted, false);
+            }
+            return;
+        };
+        let Some(origin) = sub.management_origin.clone().filter(|_| sub.manage_servers) else {
+            label(ui, "Войдите с ключом аккаунта администратора.", 14.0, p.muted, false);
+            return;
+        };
+        let inventory = sub.inventory.as_ref();
+        let rows = inventory.and_then(|data| data["accounts"].as_array());
+        let load_id = ui.id().with(("load-users", origin.as_str()));
+        let mut action = None;
+        let mut dismiss_key = false;
+        ui.add_enabled_ui(self.infra_update.is_none(), |ui| {
+            if button(ui, p, "Обновить список", ButtonKind::Secondary).clicked()
+                || (rows.is_none() && !ui.data(|data| data.get_temp::<bool>(load_id).unwrap_or(false)))
+            {
+                action = Some(InfraOperation::Accounts);
+                ui.data_mut(|data| data.insert_temp(load_id, true));
+            }
+            if let Some(key) = inventory.and_then(|data| data["issued_account_key"].as_str()) {
+                p.frame(true).show(ui, |ui| {
+                    label(ui, "Ключ входа готов", 16.0, p.text, true);
+                    if button(ui, p, "Скопировать ключ", ButtonKind::Primary).clicked() {
+                        ui.ctx().copy_text(key.to_owned());
+                    }
+                    dismiss_key = button(ui, p, "Готово", ButtonKind::Quiet).clicked();
+                });
+            }
+            let name_id = ui.id().with("new-user-name");
+            let mut name = ui.data_mut(|data| data.get_temp::<String>(name_id)).unwrap_or_default();
+            input(ui, p, TextEdit::singleline(&mut name).hint_text("Имя нового пользователя").char_limit(64));
+            if ui.add_enabled_ui(!name.trim().is_empty() && name.trim().len() <= 64, |ui| {
+                button(ui, p, "Добавить пользователя", ButtonKind::Primary)
+            }).inner.clicked() {
+                action = Some(InfraOperation::AccountCreate { username: name.trim().into() });
+                name.clear();
+            }
+            ui.data_mut(|data| data.insert_temp(name_id, name));
+            if let Some(rows) = rows {
+                if rows.is_empty() { label(ui, "Нет пользователей.", 14.0, p.muted, false); }
+                for row in rows {
+                    let Some(username) = row["username"].as_str() else { continue };
+                    if username.starts_with("garlic-subscription-") { continue; }
+                    let admin = row["role"] == "admin";
+                    let enabled = row["enabled"] == true;
+                    ui.push_id(username, |ui| p.frame(false).show(ui, |ui| {
+                        label(ui, username, 17.0, p.text, true);
+                        let status = if admin { "Администратор" } else if !enabled { "Отключён" }
+                            else if row["status"] == "expired" { "Подписка истекла" } else { "Активен" };
+                        label(ui, status, 14.0, p.muted, false);
+                        let expires = row["subscription_expires_utc"].as_str();
+                        label(ui, expires.map_or_else(|| "Срок подписки не ограничен".into(),
+                            |value| format!("Подписка до {value}")), 14.0, p.muted, false);
+                        if let Some(limit) = row.get("device_limit") {
+                            let limit = limit.as_u64().map_or_else(|| "без лимита".into(), |n| n.to_string());
+                            let count = row["active_devices"].as_u64().unwrap_or(0);
+                            label(ui, format!("Устройства {count} · {limit}"), 14.0, p.muted, false);
+                        }
+                        if !admin {
+                            ui.horizontal_wrapped(|ui| {
+                                if enabled && button(ui, p, "Выпустить ключ", ButtonKind::Quiet).clicked() {
+                                    action = Some(InfraOperation::AccountIssueKey { username: username.into() });
+                                }
+                                if button(ui, p, if enabled { "Отключить" } else { "Включить" }, ButtonKind::Quiet).clicked() {
+                                    self.confirm = Some(Confirm::AccountEnabled {
+                                        origin: origin.clone(), username: username.into(), enabled: !enabled,
+                                    });
+                                }
+                                if button(ui, p, "Удалить", ButtonKind::Quiet).clicked() {
+                                    self.confirm = Some(Confirm::AccountRemove { origin: origin.clone(), username: username.into() });
+                                }
+                            });
+                            ui.collapsing("Изменить срок подписки", |ui| {
+                                let key = ui.id().with("subscription-expiry");
+                                let mut value = ui.data_mut(|data| data.get_temp::<String>(key))
+                                    .unwrap_or_else(|| expires.unwrap_or("unlimited").into());
+                                input(ui, p, TextEdit::singleline(&mut value).hint_text("Дата UTC или unlimited").char_limit(64));
+                                ui.data_mut(|data| data.insert_temp(key, value.clone()));
+                                if !value.trim().is_empty() && button(ui, p, "Сохранить срок", ButtonKind::Secondary).clicked() {
+                                    action = Some(InfraOperation::AccountSubscription {
+                                        username: username.into(), subscription: value.trim().into(),
+                                    });
+                                }
+                            });
+                        }
+                    }));
+                }
+            }
+        });
+        if dismiss_key { self.clear_account_key(); }
+        if let Some(action) = action {
+            self.load_registry(ui.ctx(), Operation::Infra { endpoint: origin.clone(), origin, action });
         }
     }
 

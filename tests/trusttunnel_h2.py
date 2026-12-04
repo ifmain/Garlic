@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 import h2.config
 import h2.connection
@@ -45,6 +46,10 @@ class Endpoint(socketserver.BaseRequestHandler):
                     target = headers[":authority"]
                     if target == "disconnect.test:443":
                         return
+                    if target == "silent.test:443":
+                        # The peer, including its PING responder, disappears without closing the socket.
+                        self.server.retire_silent_peer.wait(30)
+                        return
                     if target == "_check":
                         status = "200"
                     elif not authorized or target == "reauth.test:443":
@@ -72,6 +77,7 @@ def verify(core, folder):
     tls.set_alpn_protocols(["h2"])
     with socketserver.ThreadingTCPServer(("127.0.0.1",0),Endpoint) as endpoint:
         endpoint.daemon_threads = True
+        endpoint.retire_silent_peer = threading.Event()
         endpoint.socket = tls.wrap_socket(endpoint.socket, server_side=True)
         threading.Thread(target=endpoint.serve_forever,daemon=True).start()
         url = f"https://127.0.0.1:{endpoint.server_address[1]}"
@@ -117,7 +123,22 @@ def verify(core, folder):
                                 assert bytes(buf)==chunk
                             sock.shutdown(socket.SHUT_WR)
                             assert sock.recv(1)==b""
+                with socket.create_connection(local, 3) as sock:
+                    sock.settimeout(12)
+                    sock.sendall(b"CONNECT silent.test:443 HTTP/1.1\r\nHost: silent.test:443\r\n\r\n")
+                    assert b"502" in sock.recv(128)
+                until = time.monotonic() + 16
+                while True:
+                    with socket.create_connection(local, 3) as sock:
+                        sock.settimeout(11)
+                        sock.sendall(b"CONNECT echo.test:443 HTTP/1.1\r\nHost: echo.test:443\r\n\r\n")
+                        if b"200" in sock.recv(128):
+                            sock.sendall(b"restored")
+                            assert sock.recv(8) == b"restored"
+                            break
+                    assert time.monotonic() < until, "client kept reusing a silent HTTP/2 session"
             finally:
+                endpoint.retire_silent_peer.set()
                 child.terminate()
                 child.wait(timeout=10)
         finally:
@@ -127,4 +148,4 @@ def verify(core, folder):
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as folder:
         verify(Path(sys.argv[1]).resolve(), Path(folder))
-    print("PASS: h2 ALPN, CA verification, Basic auth, CONNECT success/refusal, echo, half-close")
+    print("PASS: h2 ALPN, CA verification, Basic auth, CONNECT success/refusal, echo, half-close, silent peer recovery")

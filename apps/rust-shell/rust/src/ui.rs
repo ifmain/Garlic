@@ -35,6 +35,8 @@ enum Page {
     Engines,
     Logs,
     Settings,
+    #[cfg(any(windows, target_os = "android"))]
+    Users,
     Profile,
     Appearance,
     Updates,
@@ -54,6 +56,8 @@ impl Page {
             Self::Engines => "Ядра подключения",
             Self::Logs => "Журнал",
             Self::Settings => "Настройки",
+            #[cfg(any(windows, target_os = "android"))]
+            Self::Users => "Управление пользователями",
             Self::Profile => "Профиль",
             Self::Appearance => "Оформление",
             Self::Updates => "Обновления",
@@ -81,6 +85,8 @@ impl Page {
             Self::Engines => "bolt",
             Self::Logs => "file",
             Self::Settings => "gear",
+            #[cfg(any(windows, target_os = "android"))]
+            Self::Users => "profile",
             Self::Profile => "profile",
             Self::Appearance => "sun",
             Self::Updates => "update",
@@ -151,6 +157,7 @@ enum Confirm {
     SignOut,
     ClearLog,
     AccountEnabled { origin: String, username: String, enabled: bool },
+    AccountRemove { origin: String, username: String },
 }
 
 #[cfg(windows)]
@@ -475,7 +482,12 @@ impl Demo {
     fn show_destination(&mut self, page: Page) {
         #[cfg(any(windows, target_os = "android"))]
         {
-            self.registry = Default::default();
+            if !matches!((self.page, page), (Page::Settings, Page::Users) | (Page::Users, Page::Settings)) {
+                self.registry = Default::default();
+            }
+            if self.page == Page::Users && page != Page::Users {
+                self.clear_account_key();
+            }
             self.pairing_form = Default::default();
         }
         self.page = page;
@@ -660,6 +672,11 @@ impl Demo {
             } else {
                 ("Отключить аккаунт?", "Действующие ключи и подключения этого аккаунта будут отозваны.", "Отключить")
             },
+            Confirm::AccountRemove { ref username, .. } => (
+                "Удалить пользователя?",
+                username.as_str(),
+                "Удалить",
+            ),
             Confirm::ClearLog => (
                 "Очистить журнал?",
                 "Записи этого сеанса будут удалены.",
@@ -699,6 +716,12 @@ impl Demo {
                     self.load_registry(ctx, registry::Operation::Infra {
                         endpoint: origin.clone(), origin,
                         action: garlic_client_logic::management::InfraOperation::AccountEnabled { username, enabled },
+                    });
+                }
+                Confirm::AccountRemove { origin, username } => {
+                    self.load_registry(ctx, registry::Operation::Infra {
+                        endpoint: origin.clone(), origin,
+                        action: garlic_client_logic::management::InfraOperation::AccountRemove { username },
                     });
                 }
                 Confirm::ClearLog => {
