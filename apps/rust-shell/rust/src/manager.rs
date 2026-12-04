@@ -125,9 +125,22 @@ impl State {
         match garlic_state::read::<String>(&scope) {
             Ok(saved) if matches!(saved.as_str(), "vpn" | "proxy") => state.data["scope"] = json!(saved),
             Err(error) if error.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => {
-                let legacy = std::env::var_os("APPDATA").map(std::path::PathBuf::from)
-                    .and_then(|path| std::fs::read_to_string(path.join("Garlic Alpha/client.ui-mode.txt")).ok());
-                if let Some(selected @ ("vpn" | "proxy")) = legacy.as_deref().map(str::trim) {
+                let legacy = if let Some(profile) = std::env::var_os("GARLIC_CLIENT_CONFIG") {
+                    vec![std::path::PathBuf::from(profile).with_file_name("client.ui-mode.txt")]
+                } else {
+                    let appdata = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+                    appdata.map_or_else(Vec::new, |path| {
+                        vec![path.join("Garlic Alpha/client.ui-mode.txt"), path.join("Garlic/client.ui-mode.txt")]
+                    })
+                };
+                let selected = legacy.iter().find_map(|path| {
+                    match std::fs::read_to_string(path).ok()?.trim() {
+                        "proxy" => Some("proxy"),
+                        "vpn" => Some("vpn"),
+                        _ => None,
+                    }
+                });
+                if let Some(selected) = selected {
                     state.data["scope"] = json!(selected);
                     garlic_state::save(&scope, &selected).map_err(io::Error::other)?;
                 }
