@@ -11,7 +11,7 @@ use garlic_relay_data::control::{
 };
 use garlic_state::StateError;
 use reqwest::Method;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
@@ -158,6 +158,10 @@ impl Proxy {
         let route = if endpoint.route == Route::Direct { "direct" } else { "ingress" };
         crate::journal::write(&self.settings.config, event,
             &format!("via={} cause={}", route, crate::journal::reason(error)));
+        crate::journal::connection(
+            if event == "relay_error" { "flow_relay_failed" } else { "flow_open_failed" },
+            json!({"code":crate::journal::reason(error),"route":crate::journal::route(&endpoint.url,route)}),
+        );
     }
 
     fn status(&self) -> Value {
@@ -312,6 +316,10 @@ impl Proxy {
                     let via = if endpoint.route == Route::Direct { "direct" } else { "ingress" };
                     crate::journal::write(&self.settings.config, "route_selected",
                         &format!("via={} protocol={} ping_ms={}", via, protocol.name(), ping));
+                    crate::journal::connection("route_selected",json!({
+                        "route":crate::journal::route(&endpoint.url,via),
+                        "protocol":protocol.name(),"ping_ms":ping,
+                    }));
                 }
                 Ok((exchange, open.stream_id, device))
             }
@@ -803,6 +811,7 @@ pub(crate) fn serve_inner(
     });
     let generation = settings.stop_generation()?;
     crate::journal::write(&settings.config, "proxy_ready", "");
+    crate::journal::connection("proxy_ready", json!({"address":proxy.address,"capacity":512}));
     health::start(&proxy);
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let renew = proxy.clone();
@@ -812,6 +821,9 @@ pub(crate) fn serve_inner(
         {
             crate::journal::write(&renew.settings.config, "traffic", &format!("rx_bytes={} tx_bytes={} active={}",
                 renew.traffic.rx.load(Ordering::Relaxed), renew.traffic.tx.load(Ordering::Relaxed), renew.active.load(Ordering::Relaxed)));
+            if crate::journal::enabled() {
+                crate::journal::connection("snapshot", renew.metrics.snapshot(&renew.traffic));
+            }
             renew.devices.maintain();
         }
     });

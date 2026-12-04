@@ -58,6 +58,15 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
             Err(error) => return Err(error.into()),
         };
         let mode: String = env.get_string(&mode)?.into();
+        let protocol = match mode.as_str() {
+            "garlic" | "garlic-ru" => "Garlic",
+            "trust" | "trust-ru" => "TrustTunnel",
+            "dev" => "Dev Connection",
+            _ => "unknown",
+        };
+        garlic_internal_network::begin_connection_journal(
+            files.join(garlic_client_logic::diagnostics::FILE), env!("CARGO_PKG_VERSION"), protocol, "system",
+        );
         let vm = env.get_java_vm()?;
         let logger = env.new_global_ref(&service)?;
         let record = |message: &str| {
@@ -146,6 +155,11 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
         initial
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    if let Ok(Err(error)) = &result {
+        garlic_internal_network::connection_event("proxy_error",
+            serde_json::json!({"code":garlic_internal_network::connection_error_code(&error.to_string())}));
+    }
+    garlic_internal_network::finish_connection_journal(matches!(&result, Ok(Ok(()))));
     READY.store(false, Ordering::Release);
     matches!(result, Ok(Ok(()))) as jboolean
 }

@@ -1,11 +1,65 @@
 use chrono::{DateTime, NaiveDate, Utc};
-use std::{fs, io::Write, path::Path, sync::Mutex, time::{Instant, SystemTime}};
+use std::{fs, io::Write, path::{Path, PathBuf}, sync::Mutex, time::{Instant, SystemTime}};
+use serde_json::{json, Value};
+use uuid::Uuid;
 
 static LAST_ERROR: Mutex<Option<(&'static str, String, Instant)>> = Mutex::new(None);
+static CONNECTION: Mutex<Option<ConnectionLog>> = Mutex::new(None);
+
+struct ConnectionLog {
+    file: PathBuf,
+    run_id: Uuid,
+    recent: Option<(&'static str, Value, Instant)>,
+}
+
+pub fn begin(file: PathBuf, version: &str, protocol: &str, scope: &str) {
+    *CONNECTION.lock().unwrap() = Some(ConnectionLog { file, run_id: Uuid::new_v4(), recent: None });
+    connection("proxy_starting", json!({"version":version,"core_version":env!("CARGO_PKG_VERSION"),"protocol":protocol,"scope":scope}));
+}
+
+pub fn finish(success: bool) {
+    connection("proxy_stopped", json!({"success":success}));
+    *CONNECTION.lock().unwrap() = None;
+}
+
+pub fn enabled() -> bool { CONNECTION.lock().unwrap().is_some() }
+
+pub fn connection(event: &'static str, fields: Value) {
+    let mut enabled = CONNECTION.lock().unwrap();
+    let Some(log) = enabled.as_mut() else { return };
+    if matches!(event, "flow_open_failed" | "flow_relay_failed") {
+        if log.recent.as_ref().is_some_and(|(previous, detail, at)| {
+            *previous == event && detail == &fields && at.elapsed().as_secs() < 2
+        }) { return; }
+        log.recent = Some((event, fields.clone(), Instant::now()));
+    }
+    let now: DateTime<Utc> = SystemTime::now().into();
+    let record = json!({"event":event,"fields":fields,"run_id":log.run_id,
+        "unix_ms":now.timestamp_millis(),"utc":now.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
+    let rotate = fs::metadata(&log.file).is_ok_and(|value| value.len() >= garlic_client_logic::diagnostics::MAX_BYTES - 1024);
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).write(true).append(!rotate).truncate(rotate).open(&log.file) {
+        let line = format!("{record}\n");
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+pub fn phase<T>(stage: &'static str, started: Instant, result: &Result<T, garlic_state::StateError>) {
+    connection("startup_phase", json!({"stage":stage,"duration_ms":started.elapsed().as_millis() as u64,
+        "success":result.is_ok(),"code":result.as_ref().err().map(|error| reason(&error.to_string()))}));
+}
+
+pub fn route(origin: &str, via: &str) -> Value {
+    let origin = url::Url::parse(origin).ok().filter(|url| url.scheme()=="https")
+        .and_then(|url| Some(format!("https://{}:{}/",url.host_str()?,url.port_or_known_default()?)));
+    json!({"origin":origin,"via":via})
+}
 
 pub fn reason(message: &str) -> &'static str {
     let text = message.to_ascii_lowercase();
     for (needle, label) in [
+        ("open_unavailable", "open_unavailable"), ("destination refused", "destination_connect_failed"),
+        ("only one usage of each socket address", "proxy_port_in_use"), ("os error 10048", "proxy_port_in_use"),
+        ("no authenticated trusttunnel route", "no_eligible_route"), ("under maintenance", "maintenance"),
         ("401", "unauthorized"), ("403", "forbidden"), ("409", "conflict"),
         ("429", "rate_limited"), ("503", "service_unavailable"), ("capacity", "capacity"),
         ("invaliddestination", "invalid_destination"), ("invalid_destination", "invalid_destination"), ("connectfailed", "destination_connect_failed"),

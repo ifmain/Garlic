@@ -31,7 +31,10 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
             let session = sessions.entries.get(origin)
                 .filter(|s| !s.token.is_empty() && s.expires_at > crate::settings::time())
                 .ok_or("missing or expired TrustTunnel session")?;
-            let lease = devices.claim(origin, session, false)?;
+            let started = std::time::Instant::now();
+            let lease = devices.claim(origin, session, false);
+            crate::journal::phase("device_access", started, &lease);
+            let lease = lease?;
             let url = url::Url::parse(origin)?;
             let host = url.host_str().ok_or("missing TrustTunnel hostname")?;
             let mut roots = base_roots.clone();
@@ -49,7 +52,8 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
                 },
                 current: Mutex::new(None),
             });
-            rt.block_on(async {
+            let started = std::time::Instant::now();
+            let warmup = rt.block_on(async {
                 // Bound the entire probe, including the HTTP/2 upgrade.
                 tokio::time::timeout(Duration::from_secs(10), async {
                     let Session::H2(session) = endpoint.session().await? else {
@@ -59,8 +63,11 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
                     drop(session.open_udp().await?);
                     Ok::<_, StateError>(())
                 })
-                .await
-            })??;
+                .await?
+            });
+            crate::journal::phase("transport_warmup", started, &warmup);
+            warmup?;
+            crate::journal::connection("route_selected", json!({"route":crate::journal::route(origin,if entry_relay {"through_ru"}else{"direct"}),"protocol":"TrustTunnel"}));
             Ok(endpoint)
         };
         match try_origin() {
@@ -115,21 +122,27 @@ fn serve_desktop(rt: tokio::runtime::Runtime, routes: Routes, host: String, star
         let listener = TcpListener::bind(crate::tunnel::desktop_proxy_address(proxy_only)).await
             .inspect_err(|error| crate::tunnel::report_proxy_bind(error))?;
         let addr=listener.local_addr()?;
+        crate::journal::connection("proxy_ready", json!({"address":addr,"capacity":128}));
         let applications=crate::tunnel::Applications::load(proxy_only)?;
         let capture=!proxy_only || applications.enabled();
         let ready=Arc::new(AtomicBool::new(!capture));
         let adapter = if capture {
             Some(crate::tunnel::windows_with_apps(addr, bypass, ready.clone(), egress, applications)?)
         } else { None };
-        let task = tokio::spawn(serve_routes(listener, Arc::new(routes)));
+        let routes = Arc::new(routes);
+        let task = tokio::spawn(serve_routes(listener, routes.clone()));
         let mut announced=false;
         let mut renewal=tokio::time::interval(Duration::from_secs(8));
+        let mut samples=tokio::time::interval(Duration::from_secs(10));
         while !stop.load(Ordering::Acquire) && !task.is_finished() && adapter.as_ref().is_none_or(|a| a.active()) {
             if !announced && ready.load(Ordering::Acquire) {
                 println!("{}",json!({"state":"ready","host":host,"proxy":addr,"route":startup_route}));
                 announced=true;
             }
             tokio::select! {
+                _=samples.tick(), if crate::journal::enabled()=>{
+                    crate::journal::connection("snapshot", routes.metrics.snapshot(&routes.traffic));
+                }
                 _=renewal.tick(), if devices.is_some()=>{
                     if let Some(devices)=devices.clone() { tokio::task::spawn_blocking(move || devices.maintain()).await?; }
                 }

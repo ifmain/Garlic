@@ -1188,13 +1188,47 @@ impl Demo {
     }
 
     fn logs(&mut self, ui: &mut Ui) {
+        #[cfg(windows)]
+        {
+            let Some(directory) = self.config.as_deref() else { return };
+            let rows = super::connection_journal::recent(ui.ctx(), directory);
+            let p = self.palette;
+            framed(ui, p, false, 0.0, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(!rows.is_empty(), |ui| {
+                        if button(ui, p, "Экспорт журнала", ButtonKind::Primary).clicked() {
+                            let result = self.export.as_deref().and_then(super::tray::save_log)
+                                .map(|path| super::connection_journal::export(directory, &path).map(|_| path));
+                            if let Some(result) = result {
+                                self.notice = Some(match result {
+                                    Ok(path) => format!("Журнал сохранён. {}", path.display()),
+                                    Err(error) => format!("Не удалось сохранить журнал. {error}"),
+                                });
+                            }
+                        }
+                        if button(ui, p, "Очистить журнал", ButtonKind::Secondary).clicked() {
+                            self.confirm = Some(Confirm::ClearLog);
+                        }
+                    });
+                });
+                if rows.is_empty() {
+                    label(ui, "Пока нет событий подключения", 14.0, p.muted, false);
+                }
+                for row in rows.iter().rev() {
+                    divider(ui, p);
+                    label(ui, super::connection_journal::line(row), 13.0, p.text, false);
+                }
+            });
+        }
         #[cfg(target_os="android")]
         {
+            let rows = self.config.as_deref()
+                .map(|directory| super::connection_journal::recent(ui.ctx(), directory)).unwrap_or_default();
             let text = self.config.as_ref()
                 .and_then(|d| std::fs::read_to_string(d.join("vpn-events.log")).ok()).unwrap_or_default();
             let p = self.palette;
             ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(!text.is_empty(), |ui| {
+                ui.add_enabled_ui(!text.is_empty() || !rows.is_empty(), |ui| {
                     if button(ui, p, "Отправить файл", ButtonKind::Primary).clicked() {
                         self.share_log();
                     }
@@ -1203,14 +1237,17 @@ impl Demo {
                     }
                 });
             });
-            if text.is_empty() {
+            if text.is_empty() && rows.is_empty() {
                 ui.label("Пока нет событий подключения");
             }
-            for line in text.lines().rev() {
-                ui.label(line);
+            if rows.is_empty() {
+                for line in text.lines().rev() { ui.label(line); }
+            } else {
+                for row in rows.iter().rev() { ui.label(super::connection_journal::line(row)); }
             }
-            return;
         }
+        #[cfg(not(any(windows, target_os = "android")))]
+        {
         let p = self.palette;
         framed(ui, p, false, 0.0, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1236,8 +1273,10 @@ impl Demo {
                 );
             }
         });
+        }
     }
 
+    #[cfg(not(any(windows, target_os = "android")))]
     fn export_log(&mut self) {
         let result = (|| {
             let data = self.session.request("/api/log", None)?;
@@ -1279,6 +1318,7 @@ fn s(value: &Value) -> &str {
     value.as_str().unwrap_or("")
 }
 
+#[cfg(not(any(windows, target_os = "android")))]
 fn log_time(value: &Value) -> String {
     let seconds = value.as_u64().unwrap_or(0) % 86_400;
     format!(
@@ -1289,6 +1329,7 @@ fn log_time(value: &Value) -> String {
     )
 }
 
+#[cfg(not(any(windows, target_os = "android")))]
 fn log_action(value: &str) -> &str {
     match value {
         "theme" => "Изменена тема",

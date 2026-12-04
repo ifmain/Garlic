@@ -49,6 +49,11 @@ impl Connection {
         let path = std::env::current_exe()?.with_file_name("garlic-internal-network.exe");
         let mut command = Command::new(&path);
         command.env(garlic_client_logic::WINDOWS_LOCAL_PROXY_ENV, "1");
+        if let Some(directory) = std::env::var_os("LOCALAPPDATA") {
+            use garlic_client_logic::diagnostics;
+            command.env(diagnostics::PATH_ENV, std::path::PathBuf::from(directory).join("Garlic Demo").join(diagnostics::FILE))
+                .env(diagnostics::VERSION_ENV, env!("CARGO_PKG_VERSION"));
+        }
         if has_application_routes(proxy_only, rules) {
             command.env("GARLIC_PROXY_APP_RULES", rules.to_string());
         } else {

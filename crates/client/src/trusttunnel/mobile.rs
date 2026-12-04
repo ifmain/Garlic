@@ -115,6 +115,7 @@ pub fn run_mobile_route(
         let mut claimed = None;
         let result = async {
         let mut stage = "Авторизация устройства";
+        let mut stage_code = "device_access";
         let mut started = std::time::Instant::now();
         let ordinary = async {
             event(stage);
@@ -122,9 +123,11 @@ pub fn run_mobile_route(
                 .json(&json!({"device_id":device,"takeover":false})).send().await?.error_for_status()?.json::<Value>().await?;
             let token=lease["token"].as_str().ok_or("invalid device lease")?.to_owned();
             claimed = Some(token.clone());
+            crate::journal::phase(stage_code, started, &Ok(()));
             event(&format!("Авторизация подтверждена за {} мс", started.elapsed().as_millis()));
             started = std::time::Instant::now();
             stage = "Поиск адреса выходного узла";
+            stage_code = "resolve_exit";
             let addresses = match addresses {
                 Some(peers) => peers,
                 None => tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host((host.as_str(), 9445))).await??.collect(),
@@ -135,14 +138,21 @@ pub fn run_mobile_route(
                 current:Mutex::new(None)
             });
             event(&format!("Адреса выходного узла получены за {} мс", started.elapsed().as_millis()));
+            crate::journal::phase(stage_code, started, &Ok(()));
             started = std::time::Instant::now();
             stage = "Подключение TrustTunnel по HTTP/2";
+            stage_code = "transport_warmup";
             event(stage);
             let Session::H2(session)=endpoint.session().await? else {unreachable!()};
             stage = "Проверка канала TrustTunnel";
             session.check().await?;
             stage = "Открытие UDP-канала TrustTunnel";
             drop(session.open_udp().await?);
+            crate::journal::phase(stage_code, started, &Ok(()));
+            crate::journal::connection("route_selected",json!({
+                "route":crate::journal::route(ordinary_origin.as_str(),if ingress {"through_ru"}else{"direct"}),
+                "protocol":"TrustTunnel",
+            }));
             event(&format!("Проверка канала TrustTunnel (HTTP/2 и UDP) за {} мс", started.elapsed().as_millis()));
             Ok::<_,StateError>((endpoint,token))
         };
@@ -161,6 +171,10 @@ pub fn run_mobile_route(
                     (Routes::with_android(None, Arc::new(reserve)), String::new())
                 }
                 (Err(error), _) => {
+                    crate::journal::connection("startup_phase",json!({
+                        "stage":stage_code,"duration_ms":started.elapsed().as_millis() as u64,
+                        "success":false,"code":crate::journal::reason(&error.to_string()),
+                    }));
                     let reason = if let Some(http) = error.downcast_ref::<reqwest::Error>() {
                         if let Some(code) = http.status() { format!("HTTP {}",code.as_u16()) }
                         else if http.is_timeout() { "тайм-аут запроса".into() }
@@ -182,16 +196,25 @@ pub fn run_mobile_route(
         if stop.load(Ordering::Acquire){return Ok(())}
         let listener=TcpListener::bind(("127.0.0.1",0)).await?;
         let proxy=listener.local_addr()?;
+        crate::journal::connection("proxy_ready",json!({"address":proxy,"capacity":128}));
         // Device creation owns a synchronous runtime and runs outside this Tokio executor.
         let tunnel=tokio::task::spawn_blocking(move ||crate::tunnel::android(fd,proxy)).await??;
-        let server=tokio::spawn(serve_routes(listener,Arc::new(routes)));
+        let routes = Arc::new(routes);
+        let server=tokio::spawn(serve_routes(listener,routes.clone()));
         crate::android_meter::set_protocol(if reserve_active { "Dev · HTTPS" } else { "TrustTunnel" });
         ready.store(true,Ordering::Release);
         event(if reserve_active { "Резерв HTTPS готов к передаче TCP" } else { "TrustTunnel готов к передаче трафика" });
         let mut last_renew=std::time::Instant::now();
         let mut renew=tokio::time::interval(Duration::from_secs(10));
+        let mut samples=tokio::time::interval(Duration::from_secs(10));
         while tunnel.active() && !server.is_finished() && !stop.load(Ordering::Acquire) {
             tokio::select! {
+                _=samples.tick()=>{
+                    let mut sample = routes.metrics.snapshot(&routes.traffic);
+                    sample["rx_bytes"] = json!(crate::android_meter::bytes(true));
+                    sample["tx_bytes"] = json!(crate::android_meter::bytes(false));
+                    crate::journal::connection("snapshot",sample);
+                }
                 _=renew.tick(),if !token.is_empty()=>{
                     let reply=client.post(url.join("/v1/auth/device/renew")?).bearer_auth(key).json(&json!({"token":token})).send().await;
                     match reply {

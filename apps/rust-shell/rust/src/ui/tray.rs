@@ -100,9 +100,9 @@ pub(super) fn save_log(directory: &Path) -> Option<PathBuf> {
     file_dialog(
         true,
         directory,
-        "garlic-demo-log.txt",
-        "Текстовый файл (*.txt)\0*.txt\0\0",
-        "txt",
+        "garlic-journal.jsonl",
+        "JSON Lines (*.jsonl)\0*.jsonl\0\0",
+        "jsonl",
     )
 }
 

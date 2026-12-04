@@ -1,4 +1,5 @@
 mod socks_udp;
+use crate::metrics::{Metrics, Traffic};
 use crate::proxy::{receive_proxy_request, Request};
 #[cfg(any(windows, test))]
 use crate::proxy::DesktopReserve;
@@ -61,6 +62,8 @@ impl PersonalReserve {
 
 struct Routes {
     ordinary: Option<Arc<Endpoint>>,
+    metrics: Metrics,
+    traffic: Traffic,
     #[cfg(any(windows, target_os = "android", test))]
     reserve: Option<PersonalReserve>,
 }
@@ -69,6 +72,8 @@ impl Routes {
     fn ordinary_only(endpoint: Arc<Endpoint>) -> Self {
         Self {
             ordinary: Some(endpoint),
+            metrics: Metrics::default(),
+            traffic: Traffic::default(),
             #[cfg(any(windows, target_os = "android", test))]
             reserve: None,
         }
@@ -79,12 +84,12 @@ impl Routes {
         ordinary: Option<Arc<Endpoint>>,
         reserve: Arc<DesktopReserve>,
     ) -> Self {
-        Self { ordinary, reserve: Some(PersonalReserve::Desktop(reserve)) }
+        Self { ordinary, metrics: Metrics::default(), traffic: Traffic::default(), reserve: Some(PersonalReserve::Desktop(reserve)) }
     }
 
     #[cfg(any(target_os = "android", all(test, unix)))]
     fn with_android(ordinary: Option<Arc<Endpoint>>, reserve: Arc<AndroidHttpsReserve>) -> Self {
-        Self { ordinary, reserve: Some(PersonalReserve::Android(reserve)) }
+        Self { ordinary, metrics: Metrics::default(), traffic: Traffic::default(), reserve: Some(PersonalReserve::Android(reserve)) }
     }
 
     async fn open_tcp(&self, dest: &str) -> Result<Channel, StateError> {
@@ -344,9 +349,12 @@ async fn serve_stream(socket: TcpStream, routes: Arc<Routes>) -> Result<(), Stat
             .await?;
         return Ok(());
     };
+    let _active = routes.metrics.begin();
     let tunnel = match routes.open_tcp(&dest).await {
         Ok(tunnel) => tunnel,
         Err(e) => {
+            routes.metrics.failed();
+            crate::journal::connection("flow_open_failed",json!({"code":crate::journal::reason(&e.to_string())}));
             let refused: &[u8] = if socks {
                 &[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]
             } else {
@@ -373,13 +381,30 @@ async fn serve_stream(socket: TcpStream, routes: Arc<Routes>) -> Result<(), Stat
         Channel::H3(tunnel) => return tunnel.relay(&mut local).await,
         #[cfg(any(windows, target_os = "android", test))]
         Channel::PersonalHttps(mut tunnel) => {
-            tokio::io::copy_bidirectional(&mut local, &mut tunnel).await?;
+            let (tx, rx) = tokio::io::copy_bidirectional(&mut local, &mut tunnel).await?;
+            routes.record_bytes(tx, rx);
             return Ok(());
         }
     };
     match tokio::io::copy_bidirectional(&mut local, &mut tunnel).await {
-        Err(e) if e.kind() != io::ErrorKind::ConnectionReset => Err(e.into()),
+        Err(e) if e.kind() != io::ErrorKind::ConnectionReset => {
+            routes.metrics.failed();
+            crate::journal::connection("flow_relay_failed",json!({"code":crate::journal::reason(&e.to_string())}));
+            Err(e.into())
+        }
+        Ok((tx, rx)) => {
+            routes.record_bytes(tx, rx);
+            Ok(())
+        }
         _ => Ok(()),
+    }
+}
+
+impl Routes {
+    fn record_bytes(&self, tx: u64, rx: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.traffic.tx.fetch_add(tx, Relaxed);
+        self.traffic.rx.fetch_add(rx, Relaxed);
     }
 }
 #[cfg(test)]

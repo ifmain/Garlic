@@ -7,6 +7,8 @@ mod jobs;
 mod metrics;
 pub mod maintenance;
 mod journal;
+#[cfg(target_os = "android")]
+pub use journal::{begin as begin_connection_journal, connection as connection_event, finish as finish_connection_journal, reason as connection_error_code};
 pub use jobs::run_job_cli;
 mod proxy;
 mod plugin_view;
@@ -44,6 +46,30 @@ fn default_proxy_bind() -> Result<SocketAddr, StateError> {
 }
 
 pub fn run(args: &[&str]) -> Result<Value, StateError> {
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os(garlic_client_logic::diagnostics::PATH_ENV) {
+        let managed = match args {
+            ["garlic-desktop", scope, _] => Some(("Garlic", *scope)),
+            ["trusttunnel", scope @ ("native" | "native-proxy" | "dev" | "dev-proxy"), ..] =>
+                Some((if scope.starts_with("dev") { "Dev Connection" } else { "TrustTunnel" },
+                    if scope.ends_with("proxy") { "proxy" } else { "system" })),
+            _ => None,
+        };
+        if let Some((protocol, scope)) = managed {
+            let version = std::env::var(garlic_client_logic::diagnostics::VERSION_ENV).unwrap_or_default();
+            journal::begin(path.into(), &version, protocol, scope);
+            let result = run_inner(args);
+            if let Err(error) = &result {
+                journal::connection("proxy_error", json!({"code":journal::reason(&error.to_string())}));
+            }
+            journal::finish(result.is_ok());
+            return result;
+        }
+    }
+    run_inner(args)
+}
+
+fn run_inner(args: &[&str]) -> Result<Value, StateError> {
     if let ["trusttunnel", operation @ ..] = args {
         return trusttunnel::run(operation);
     }

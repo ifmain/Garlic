@@ -23,7 +23,7 @@ public final class UpdateProvider extends ContentProvider {
         Context context = getContext();
         if (uri(context).equals(input)) return apk(context);
         String name = input.getLastPathSegment();
-        if (name != null && name.matches("garlic-journal-[0-9]{8}-[0-9]{6}-[a-f0-9-]{36}\\.txt")
+        if (name != null && name.matches("garlic-journal-[0-9]{8}-[0-9]{6}-[a-f0-9-]{36}\\.(txt|jsonl)")
             && journalUri(context, name).equals(input)) {
             return new File(context.getCacheDir(), name);
         }

@@ -20,6 +20,8 @@ mod registry;
 #[cfg(any(target_os = "android", test))]
 mod startup_action;
 mod screens;
+#[cfg(any(windows, target_os = "android"))]
+mod connection_journal;
 #[cfg(windows)]
 mod tray;
 
@@ -731,7 +733,13 @@ impl Demo {
                 Confirm::ClearLog => {
                     #[cfg(target_os = "android")]
                     self.clear_vpn_log();
-                    #[cfg(not(target_os = "android"))]
+                    #[cfg(windows)]
+                    if let Some(directory) = self.config.as_deref() {
+                        if let Err(error) = connection_journal::clear(ctx, directory) {
+                            self.notice = Some(format!("Не удалось очистить журнал. {error}"));
+                        }
+                    }
+                    #[cfg(not(any(windows, target_os = "android")))]
                     self.command("clear-log", "", &[]);
                 }
             }

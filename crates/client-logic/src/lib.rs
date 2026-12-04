@@ -1,4 +1,5 @@
 pub mod management;
+pub mod diagnostics;
 
 pub const WINDOWS_LOCAL_PROXY: std::net::SocketAddrV4 =
     std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 10888);

@@ -49,6 +49,17 @@ impl Metrics {
     pub fn failed(&self) {
         self.failed.fetch_add(1, Ordering::Relaxed);
     }
+    pub fn snapshot(&self, traffic: &Traffic) -> Value {
+        let recent = self.recent.lock().unwrap();
+        json!({
+            "active_streams":self.active.load(Ordering::Relaxed),
+            "total_streams":self.total.load(Ordering::Relaxed),
+            "failed_streams":self.failed.load(Ordering::Relaxed),
+            "tx_bytes":traffic.tx.load(Ordering::Relaxed),
+            "rx_bytes":traffic.rx.load(Ordering::Relaxed),
+            "route":recent.last,"route_changes":recent.changes,"error_counts":recent.errors,"ping_ms":recent.ping,
+        })
+    }
     pub fn route_error(&self, origin: &str, via: Route, message: &str) {
         let mut recent = self.recent.lock().unwrap();
         let reason = message.chars().take(200).collect::<String>();

@@ -169,7 +169,10 @@ pub fn managed_garlic(
     cfg.control_urls.retain(same_account);
     cfg.storage_urls.retain(same_account);
     let applications = Applications::load(!system)?;
-    let (api, bypass) = crate::api::Api::for_windows_vpn(&mut cfg, false, &settings)?;
+    let started = std::time::Instant::now();
+    let routing = crate::api::Api::for_windows_vpn(&mut cfg, false, &settings);
+    crate::journal::phase("resolve_route", started, &routing);
+    let (api, bypass) = routing?;
     let stop = Arc::new(AtomicBool::new(false));
     let input_stop = stop.clone();
     thread::spawn(move || {

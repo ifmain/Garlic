@@ -17,6 +17,9 @@ final class VpnJournal {
     private static File log(Context context) {
         return new File(context.getFilesDir(), "vpn-events.log");
     }
+    private static File diagnostics(Context context) {
+        return new File(context.getFilesDir(), "connection-events.jsonl");
+    }
 
     private static RandomAccessFile lockFile(Context context) throws IOException {
         return new RandomAccessFile(new File(context.getFilesDir(), "vpn-events.lock"), "rw");
@@ -33,15 +36,20 @@ final class VpnJournal {
         try (RandomAccessFile file = lockFile(context); FileLock guard = file.getChannel().lock();
              FileOutputStream out = new FileOutputStream(log(context))) {
             out.getChannel().truncate(0);
+            try (FileOutputStream structured = new FileOutputStream(diagnostics(context))) {
+                structured.getChannel().truncate(0);
+            }
         }
     }
 
     static synchronized File snapshot(Context context) throws IOException {
         String date = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-        String name = "garlic-journal-" + date + "-" + UUID.randomUUID() + ".txt";
+        File structured = diagnostics(context);
+        boolean hasDiagnostics = structured.isFile() && structured.length() > 0;
+        String name = "garlic-journal-" + date + "-" + UUID.randomUUID() + (hasDiagnostics ? ".jsonl" : ".txt");
         File target = new File(context.getCacheDir(), name);
         try (RandomAccessFile file = lockFile(context); FileLock guard = file.getChannel().lock()) {
-            Files.copy(log(context).toPath(), target.toPath());
+            Files.copy((hasDiagnostics ? structured : log(context)).toPath(), target.toPath());
         }
         return target;
     }
