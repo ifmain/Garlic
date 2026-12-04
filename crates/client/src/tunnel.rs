@@ -78,6 +78,23 @@ pub(crate) use app_proxy::Applications;
 mod windows_network;
 
 #[cfg(windows)]
+pub(crate) fn desktop_proxy_address(proxy_only: bool) -> SocketAddr {
+    use garlic_client_logic::{WINDOWS_LOCAL_PROXY, WINDOWS_LOCAL_PROXY_ENV};
+    if proxy_only && std::env::var_os(WINDOWS_LOCAL_PROXY_ENV).as_deref() == Some("1".as_ref()) {
+        WINDOWS_LOCAL_PROXY.into()
+    } else {
+        ([127, 0, 0, 1], 0).into()
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn report_proxy_bind(error: &(dyn std::error::Error + 'static)) {
+    if error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse) {
+        println!(r#"{{"state":"error","code":"proxy_port_in_use"}}"#);
+    }
+}
+
+#[cfg(windows)]
 pub fn run_vpn(
     settings: crate::settings::Settings,
     mut cfg: crate::settings::Config,
@@ -161,8 +178,10 @@ pub fn managed_garlic(
     });
     let signal = stop.clone();
     let (tx, rx) = mpsc::sync_channel(1);
+    let proxy_address = desktop_proxy_address(!system);
     let worker = thread::spawn(move || crate::proxy::serve_inner(
-        &settings, &cfg, api, "127.0.0.1:0".parse()?, signal, Some(tx), None, Some((session, None))));
+        &settings, &cfg, api, proxy_address, signal, Some(tx), None, Some((session, None)))
+        .inspect_err(|error| report_proxy_bind(error.as_ref())));
     let result = (|| -> Result<(), StateError> {
         let proxy = rx.recv_timeout(std::time::Duration::from_secs(10))?;
         let capture = system || applications.enabled();

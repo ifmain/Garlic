@@ -112,7 +112,8 @@ fn serve_desktop(rt: tokio::runtime::Runtime, routes: Routes, host: String, star
         input_stop.store(true, Ordering::Release);
     });
     rt.block_on(async {
-        let listener=TcpListener::bind(("127.0.0.1",0)).await?;
+        let listener = TcpListener::bind(crate::tunnel::desktop_proxy_address(proxy_only)).await
+            .inspect_err(|error| crate::tunnel::report_proxy_bind(error))?;
         let addr=listener.local_addr()?;
         let applications=crate::tunnel::Applications::load(proxy_only)?;
         let capture=!proxy_only || applications.enabled();

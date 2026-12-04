@@ -1,5 +1,9 @@
 pub mod management;
 
+pub const WINDOWS_LOCAL_PROXY: std::net::SocketAddrV4 =
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 10888);
+pub const WINDOWS_LOCAL_PROXY_ENV: &str = "GARLIC_WINDOWS_LOCAL_PROXY";
+
 use std::sync::Mutex;
 
 /// Android's ConnectionState tracks whether an asynchronous connection request is current.

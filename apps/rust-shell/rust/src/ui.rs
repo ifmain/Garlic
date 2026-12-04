@@ -237,6 +237,10 @@ pub fn run(
         if cfg!(windows) { "Garlic Beta" } else { "Garlic" },
         options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            if let Some(folder) = config.as_deref() {
+                crate::windows_instance::register(cc, folder)?;
+            }
             let ctx = &cc.egui_ctx;
             let mut fonts = FontDefinitions::default();
             let system_font = if android {
@@ -379,7 +383,7 @@ pub fn run(
             #[cfg(windows)]
             if std::env::args_os().any(|arg|arg=="--connect-system" || arg=="--connect-proxy"){
                 let proxy=std::env::args_os().any(|arg|arg=="--connect-proxy");
-                if proxy {demo.command("scope","proxy",&[]); }
+                demo.command("scope", if proxy { "proxy" } else { "vpn" }, &[]);
                 if let Err(e)=demo.connection.toggle(proxy, &demo.route_protocol, if demo.manual { &demo.route } else { "auto" }, &demo.state["rules"]){demo.notice=Some(e.to_string());}
             }
             #[cfg(windows)]
@@ -932,6 +936,7 @@ impl eframe::App for Demo {
             if !self.connection.running() {
                 if let Some((path, resume)) = self.updater.restart.take() {
                     let mut run = std::process::Command::new(&path);
+                    run.arg("--wait-for-instance");
                     if let Some(proxy) = resume { run.arg(if proxy {"--connect-proxy"} else {"--connect-system"}); }
                     match run.spawn() {
                         Ok(_) => { self.leaving = true; ctx.send_viewport_cmd(ViewportCommand::Close); }

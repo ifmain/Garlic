@@ -13,6 +13,7 @@ pub(super) struct Connection {
     pub(super) protocol: String,
     stopping: bool,
     pub(super) proxy_only: bool,
+    proxy_port_in_use: bool,
 }
 
 impl Connection {
@@ -47,6 +48,7 @@ impl Connection {
         }
         let path = std::env::current_exe()?.with_file_name("garlic-internal-network.exe");
         let mut command = Command::new(&path);
+        command.env(garlic_client_logic::WINDOWS_LOCAL_PROXY_ENV, "1");
         if has_application_routes(proxy_only, rules) {
             command.env("GARLIC_PROXY_APP_RULES", rules.to_string());
         } else {
@@ -90,6 +92,7 @@ impl Connection {
         });
         self.updates = Some(recv);
         self.proxy_only = proxy_only;
+        self.proxy_port_in_use = false;
         self.child = Some(child);
         Ok(())
     }
@@ -99,6 +102,9 @@ impl Connection {
                 match rx.try_recv() {
                     Ok(line) => {
                         if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+                            if event["state"] == "error" && event["code"] == "proxy_port_in_use" {
+                                self.proxy_port_in_use = true;
+                            }
                             if !self.stopping && event["state"] == "ready" {
                                 if event["route"] == "personal-https-reserve" {
                                     self.protocol = "Резерв HTTPS".into();
@@ -117,7 +123,11 @@ impl Connection {
         self.updates = None;
         let failed = !self.stopping && !status.success();
         self.stopping = false;
-        failed.then(||"Не удалось подключиться. Проверьте подписку, доступ к выходу и права на создание сетевого адаптера.".into())
+        failed.then(|| if self.proxy_port_in_use {
+            format!("Локальный прокси не запустился. Адрес {} уже занят.", garlic_client_logic::WINDOWS_LOCAL_PROXY)
+        } else {
+            "Не удалось подключиться. Проверьте подписку, доступ к выходу и права на создание сетевого адаптера.".into()
+        })
     }
 }
 
@@ -152,7 +162,7 @@ pub(super) fn elevate_for_adapter(proxy_only: bool) -> std::io::Result<bool> {
             ptr::null_mut(),
             wide("runas").as_ptr(),
             exe.as_ptr(),
-            wide(if proxy_only { "--connect-proxy" } else { "--connect-system" }).as_ptr(),
+            wide(if proxy_only { "--wait-for-instance --connect-proxy" } else { "--wait-for-instance --connect-system" }).as_ptr(),
             ptr::null(),
             1,
         )

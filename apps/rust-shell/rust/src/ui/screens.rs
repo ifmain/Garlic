@@ -111,6 +111,22 @@ impl Demo {
                 ) {
                     self.command("scope", &scope, &[]);
                 }
+        #[cfg(windows)]
+        {
+            let proxy = self.text("scope") == "proxy";
+            if self.connection.running() && proxy != self.connection.proxy_only {
+                label(ui, "Режим сменится при следующем подключении.", 13.0, p.muted, false);
+            }
+            if proxy || (self.connection.running() && self.connection.proxy_only) {
+                let address = garlic_client_logic::WINDOWS_LOCAL_PROXY.to_string();
+                ui.horizontal_wrapped(|ui| {
+                    label(ui, format!("HTTP / SOCKS5 · {address}"), 13.0, p.muted, false);
+                    if button(ui, p, "Копировать", ButtonKind::Quiet).clicked() {
+                        ui.ctx().copy_text(address);
+                    }
+                });
+            }
+        }
     }
 
     fn vpn(&mut self, ui: &mut Ui, compact: bool) {

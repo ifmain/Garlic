@@ -41,6 +41,19 @@ fn report_startup_error(error: &dyn std::error::Error) {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args_os().collect();
+    let config = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("Garlic Demo"));
+    #[cfg(windows)]
+    let _instance = {
+        let folder = config.as_deref().ok_or_else(|| io::Error::other("LOCALAPPDATA is unavailable"))?;
+        let handoff = args.iter().any(|arg| arg == "--wait-for-instance");
+        let Some(lock) = garlic_demo::windows_instance::acquire(folder, handoff)? else {
+            return Ok(());
+        };
+        lock
+    };
     let manager = std::env::current_exe()?.with_file_name("GarlicManager.exe");
     let mut process = Command::new(&manager)
         .current_dir(manager.parent().ok_or_else(|| io::Error::other("Путь к GarlicManager недоступен"))?)
@@ -64,11 +77,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         token: token.into(),
     };
     let user = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
-    let config = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .map(|p| p.join("Garlic Demo"));
     let export = user.map(|p| p.join("Downloads"));
-    let args: Vec<_> = std::env::args_os().collect();
     let verify = args
         .windows(2)
         .find(|pair| pair[0] == "--verify-ui")
@@ -95,7 +104,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     if result.is_err() && !software {
         Command::new(std::env::current_exe()?).args(&args[1..])
-            .arg("--software-rendering").spawn()?;
+            .args(["--software-rendering", "--wait-for-instance"]).spawn()?;
         return Ok(());
     }
     result

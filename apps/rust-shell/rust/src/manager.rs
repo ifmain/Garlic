@@ -59,6 +59,8 @@ pub struct State {
     device_sequence: usize,
     #[cfg(windows)]
     rules_path: Option<std::path::PathBuf>,
+    #[cfg(windows)]
+    scope_path: Option<std::path::PathBuf>,
 }
 
 impl State {
@@ -97,6 +99,8 @@ impl State {
             device_sequence: 0,
             #[cfg(windows)]
             rules_path: None,
+            #[cfg(windows)]
+            scope_path: None,
         };
         state.record("Запуск менеджера");
         state
@@ -117,6 +121,12 @@ impl State {
             Err(error) => return Err(io::Error::other(error)),
         }
         state.rules_path = Some(path);
+        let scope = config.join("connection-scope.json");
+        match garlic_state::read::<String>(&scope) {
+            Ok(saved) if matches!(saved.as_str(), "vpn" | "proxy") => state.data["scope"] = json!(saved),
+            _ => (),
+        }
+        state.scope_path = Some(scope);
         Ok(state)
     }
 
@@ -245,6 +255,12 @@ impl State {
                     _ => &["auto", "10.42.0.0/24", "10.43.0.0/24", "10.0.0.0/24"],
                 };
                 check(value, options)?;
+                #[cfg(windows)]
+                if action == "scope" {
+                    if let Some(path) = &self.scope_path {
+                        garlic_state::save(path, &value).map_err(|_| "Не удалось сохранить режим подключения")?;
+                    }
+                }
                 self.data[action] = json!(value);
                 if action == "subnet" && value == "10.0.0.0/24" {
                     self.data["roomCode"] = json!("");

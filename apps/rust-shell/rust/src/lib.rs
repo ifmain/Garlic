@@ -2,6 +2,8 @@ pub mod manager;
 pub mod ui;
 #[cfg(windows)]
 pub mod windows_install;
+#[cfg(windows)]
+pub mod windows_instance;
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
