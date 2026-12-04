@@ -5,6 +5,7 @@ param(
     [string]$AndroidTargetDir = (Join-Path $PSScriptRoot 'rust/target/android'),
     [string]$WindowsCoreTargetDir = (Join-Path $PSScriptRoot '../../.toolchains/garlic-clean-check/target/win'),
     [string]$WindowsSigningContainer,
+    [string]$ZxingJar,
     [switch]$SkipCompile,
     [Alias("Prerelease")][switch]$AndroidPrerelease,
     [switch]$AndroidUpgradeCandidate,
@@ -161,9 +162,14 @@ try {
         $classes=Join-Path $scratch 'classes'
         $dex=Join-Path $scratch 'dex'
         New-Item -ItemType Directory -Path $classes,$dex |Out-Null
-        $zxing = Join-Path $scratch 'zxing-core-3.5.4.jar'
-        Run 'curl.exe' @('--fail','--silent','--show-error','--retry','2','--max-time','35',
-            'https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.4/core-3.5.4.jar','--output',$zxing)
+        $zxing = if ($ZxingJar) {
+            (Resolve-Path -LiteralPath $ZxingJar).Path
+        } else {
+            $jar = Join-Path $scratch 'zxing-core-3.5.4.jar'
+            Run 'curl.exe' @('--fail','--silent','--show-error','--retry','2','--max-time','35',
+                'https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.4/core-3.5.4.jar','--output',$jar)
+            $jar
+        }
         if ((Get-FileHash -LiteralPath $zxing -Algorithm SHA256).Hash -ne
             '71DE5D89341B5FCF5DD89DA7F44E84D825D0E084CDF3EC77C9ABE26B0F0CEB13') {
             throw 'ZXing dependency checksum mismatch'
