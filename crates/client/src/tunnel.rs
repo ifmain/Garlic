@@ -67,6 +67,12 @@ mod packet_tests;
 
 #[cfg(windows)]
 mod direct_proxy;
+#[cfg(windows)]
+mod app_owner;
+#[cfg(windows)]
+mod app_proxy;
+#[cfg(windows)]
+pub(crate) use app_proxy::Applications;
 
 #[cfg(windows)]
 mod windows_network;
@@ -145,6 +151,7 @@ pub fn managed_garlic(
     let same_account = |url: &String| sessions.entries.get(url).is_some_and(|s| s.token == session.token && s.expires_at > crate::settings::time());
     cfg.control_urls.retain(same_account);
     cfg.storage_urls.retain(same_account);
+    let applications = Applications::load(!system)?;
     let (api, bypass) = crate::api::Api::for_windows_vpn(&mut cfg, false, &settings)?;
     let stop = Arc::new(AtomicBool::new(false));
     let input_stop = stop.clone();
@@ -155,11 +162,14 @@ pub fn managed_garlic(
     let signal = stop.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || crate::proxy::serve_inner(
-        &settings, &cfg, api, "127.0.0.1:0".parse()?, signal, Some(tx), None, Some(session)));
+        &settings, &cfg, api, "127.0.0.1:0".parse()?, signal, Some(tx), None, Some((session, None))));
     let result = (|| -> Result<(), StateError> {
         let proxy = rx.recv_timeout(std::time::Duration::from_secs(10))?;
-        let ready = Arc::new(AtomicBool::new(!system));
-        let adapter = if system { Some(windows(proxy, bypass, ready.clone())?) } else { None };
+        let capture = system || applications.enabled();
+        let ready = Arc::new(AtomicBool::new(!capture));
+        let adapter = if capture {
+            Some(windows_with_apps(proxy, bypass, ready.clone(), None, applications)?)
+        } else { None };
         let mut announced = false;
         while !stop.load(Ordering::Acquire) && !worker.is_finished() && adapter.as_ref().is_none_or(Tunnel::active) {
             if !announced && ready.load(Ordering::Acquire) {
@@ -230,6 +240,17 @@ pub(super) fn windows_with_reserve(
     ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reserve: Option<ReserveEgress>,
 ) -> Result<Tunnel, StateError> {
+    windows_with_apps(proxy, bypass, ready, reserve, Applications::default())
+}
+
+#[cfg(windows)]
+pub(super) fn windows_with_apps(
+    proxy: SocketAddr,
+    bypass: std::collections::BTreeSet<std::net::Ipv4Addr>,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reserve: Option<ReserveEgress>,
+    applications: Applications,
+) -> Result<Tunnel, StateError> {
     let mut opts = options(proxy)?;
     opts.setup(false);
     let rt = runtime()?;
@@ -261,10 +282,17 @@ pub(super) fn windows_with_reserve(
             if token.is_cancelled() {
                 return Ok(());
             }
-            let egress = std::sync::Arc::new(network.enable(bypass)?);
+            let split = applications.enabled();
+            if split {
+                app_owner::probe()?;
+            }
+            let egress = std::sync::Arc::new(network.enable(bypass, split)?);
+            if split && !egress.has_direct_ipv4() {
+                return Err("нет физического маршрута для прямых соединений".into());
+            }
             let direct_proxy = direct_proxy::DirectProxy::bind(egress.clone()).await?;
             if let Some(reserve) = reserve {
-                reserve.set(egress).map_err(|_| "reserve egress already initialized")?;
+                reserve.set(egress.clone()).map_err(|_| "reserve egress already initialized")?;
             }
             if token.is_cancelled() {
                 return Ok(());
@@ -272,9 +300,14 @@ pub(super) fn windows_with_reserve(
             network.activate()?;
             ready.store(true, Ordering::Release);
             let result: Result<(), StateError> = tokio::select! {
-                result = tun2proxy::run(dev, 1500, opts, token) => {
-                    result.map(|_| ()).map_err(|e| e.to_string().into())
-                }
+                result = async move {
+                    if split {
+                        app_proxy::run(dev, proxy, egress, applications, token).await
+                    } else {
+                        tun2proxy::run(dev, 1500, opts, token).await
+                            .map(|_| ()).map_err(|e| e.to_string().into())
+                    }
+                } => result,
                 result = direct_proxy.serve() => result,
             };
             ready.store(false, Ordering::Release);

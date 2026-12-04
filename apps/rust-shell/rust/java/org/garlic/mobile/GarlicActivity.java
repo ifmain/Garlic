@@ -160,8 +160,77 @@ public class GarlicActivity extends NativeActivity {
         }
     }
 
+    private static final int REQUEST_PAIR_CAMERA = 8220, REQUEST_PAIR_PHOTO = 8221;
+    private final java.util.concurrent.atomic.AtomicReference<String> pairingScan =
+        new java.util.concurrent.atomic.AtomicReference<>();
+
+    public void scanPairingCode() {
+        runOnUiThread(() -> new android.app.AlertDialog.Builder(this)
+            .setTitle("Сканировать QR-код")
+            .setItems(new String[]{"Камера", "Выбрать фото"}, (dialog, option) -> {
+                Intent intent = option == 0
+                    ? new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                    : new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*");
+                try {
+                    startActivityForResult(intent, option == 0 ? REQUEST_PAIR_CAMERA : REQUEST_PAIR_PHOTO);
+                } catch (android.content.ActivityNotFoundException error) {
+                    scanMessage("Не удалось открыть приложение для сканирования.");
+                }
+            }).show());
+    }
+
+    public String takePairingScan() {
+        return pairingScan.getAndSet(null);
+    }
+
+    private void scanMessage(String message) {
+        runOnUiThread(() -> android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show());
+    }
+
+    private android.graphics.Bitmap pairingPhoto(Uri uri) throws java.io.IOException {
+        if (uri == null || !"content".equals(uri.getScheme())) return null;
+        android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        try (InputStream input = getContentResolver().openInputStream(uri)) {
+            android.graphics.BitmapFactory.decodeStream(input, null, options);
+        }
+        options.inSampleSize = 1;
+        int dimension = Math.max(options.outWidth, options.outHeight);
+        while (dimension / options.inSampleSize > 1800) options.inSampleSize *= 2;
+        options.inJustDecodeBounds = false;
+        try (InputStream input = getContentResolver().openInputStream(uri)) {
+            return android.graphics.BitmapFactory.decodeStream(input, null, options);
+        }
+    }
+
+    private void decodePairingScan(int request, Intent data) {
+        try {
+            android.graphics.Bitmap image = request == REQUEST_PAIR_PHOTO ? pairingPhoto(data.getData())
+                : data.getExtras() != null ? (android.graphics.Bitmap)data.getExtras().get("data") : null;
+            if (image == null || image.getWidth() > 2000 || image.getHeight() > 2000)
+                throw new IllegalArgumentException();
+            int width = image.getWidth(), height = image.getHeight();
+            int[] pixels = new int[width * height];
+            image.getPixels(pixels, 0, width, 0, 0, width, height);
+            com.google.zxing.BinaryBitmap bitmap = new com.google.zxing.BinaryBitmap(
+                new com.google.zxing.common.HybridBinarizer(new com.google.zxing.RGBLuminanceSource(width, height, pixels)));
+            String code = new com.google.zxing.qrcode.QRCodeReader().decode(bitmap,
+                java.util.Collections.singletonMap(com.google.zxing.DecodeHintType.TRY_HARDER, Boolean.TRUE)).getText().trim();
+            if (!code.startsWith("garlic:pair:v1:") || code.length() > 256)
+                throw new IllegalArgumentException();
+            pairingScan.set(code);
+        } catch (Exception error) {
+            scanMessage("QR-код привязки не распознан. Поместите весь код в кадр или выберите снимок экрана.");
+        }
+    }
+
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == REQUEST_PAIR_CAMERA || request == REQUEST_PAIR_PHOTO) {
+            if (result == Activity.RESULT_OK && data != null)
+                new Thread(() -> decodePairingScan(request, data), "Garlic QR decoder").start();
+            return;
+        }
         if (request == 8217) {
             if (getPackageManager().canRequestPackageInstalls()) GarlicUpdate.install(this);
             else android.widget.Toast.makeText(this, "Android не разрешил установку обновления.", android.widget.Toast.LENGTH_LONG).show();

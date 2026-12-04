@@ -38,6 +38,10 @@ pub(crate) struct Egress {
 }
 
 impl Egress {
+    pub(super) fn has_direct_ipv4(&self) -> bool {
+        self.ipv4.is_some_and(|index| index != 0)
+    }
+
     fn socket(&self, target: SocketAddr, kind: Type, protocol: Protocol) -> io::Result<Socket> {
         let (index, level, opt) = match target {
             SocketAddr::V4(_) => (self.ipv4.map(u32::to_be), IPPROTO_IP, IP_UNICAST_IF),
@@ -63,6 +67,16 @@ impl Egress {
         TcpSocket::from_std_stream(socket.into())
             .connect(target)
             .await
+    }
+
+    pub(super) async fn udp(&self, target: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = self.socket(target, Type::DGRAM, Protocol::UDP)?;
+        let wildcard = if target.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) }
+            else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+        socket.bind(&SocketAddr::new(wildcard, 0).into())?;
+        let socket = UdpSocket::from_std(socket.into())?;
+        socket.connect(target).await?;
+        Ok(socket)
     }
 
     async fn dns_response(

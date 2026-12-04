@@ -1,4 +1,4 @@
-use super::registry::{Operation, RegistryView, Subscription};
+use super::registry::{Operation, Subscription};
 use super::*;
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use serde::Deserialize;
@@ -19,7 +19,6 @@ pub(super) struct Login {
 
 enum AutoResume {
     Unchecked,
-    Pending(std::sync::mpsc::Receiver<(Access, Result<Subscription, &'static str>)>),
     Done,
 }
 
@@ -106,6 +105,30 @@ fn sole_legacy(
         }))
 }
 
+#[derive(Deserialize)]
+struct SelectedSession {
+    origin: String,
+}
+
+fn last_session(directory: Option<&Path>, nodes: &[String]) -> Option<(String, LegacySession)> {
+    let directory = directory?;
+    let mut store = read_legacy_store(Some(directory))?;
+    let now = unix_time();
+    if let Ok(file) = std::fs::File::open(directory.join("garlic/client.active-session.json")) {
+        let selection = serde_json::from_reader::<_, SelectedSession>(file.take(4096)).ok()?;
+        let session = store.entries.get(&selection.origin)?;
+        if !valid_legacy(&selection.origin, session, now) {
+            return None;
+        }
+        if garlic_internal_network::maintenance::origin_available(&selection.origin, nodes) {
+            return store.entries.remove(&selection.origin).map(|session| (selection.origin, session));
+        }
+        let token = session.token.clone();
+        store.entries.retain(|_, entry| entry.token == token);
+    }
+    sole_legacy(store.entries, now, nodes)
+}
+
 fn legacy_access(origin: &str, session: LegacySession, directory: Option<&Path>)
     -> Result<Access, &'static str>
 {
@@ -140,7 +163,7 @@ impl Default for Login {
 impl Login {
     pub(super) fn primary_action(&self, running: bool) -> super::startup_action::Action {
         super::startup_action::action(running,
-            matches!(self.auto_resume, AutoResume::Unchecked | AutoResume::Pending(_)),
+            matches!(self.auto_resume, AutoResume::Unchecked),
             self.session.as_ref().and_then(Access::tunnel_login).is_some())
     }
 
@@ -235,9 +258,6 @@ impl Access {
                 serde_json::to_writer(&mut file, nodes).map_err(|_| "Не удалось записать статус узлов.")?;
                 file.persist(dir.join("node-maintenance.json")).map_err(|_| "Не удалось сохранить статус узлов.")?;
             }
-        }
-        if let Some(device) = sub.devices.iter_mut().find(|d| d.id == id) {
-            device.name = super::android_identity::model_name(app);
         }
         sub.current_device_id = Some(id.clone());
         if !sub.devices.iter().any(|d| d.id == id) && sub.enrollment_error.is_none() {
@@ -369,6 +389,11 @@ impl Access {
         }
         let mut live: Value = serde_json::from_slice(&data)
             .map_err(|_| "Сервер вернул неизвестный формат подписки.")?;
+        if read_only && live["id"].is_string() {
+            if let Some((key, directory)) = self.key.as_deref().zip(self.ca.as_deref().and_then(Path::parent)) {
+                let _ = garlic_internal_network::save_mobile_session(directory, self.origin.as_str(), key);
+            }
+        }
         if read_only && self.key.is_some() && live["id"].is_string() {
             let model = super::android_identity::model_name(app);
             let current = live["devices"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == id));
@@ -403,51 +428,21 @@ impl Access {
 
 impl Demo {
     pub(super) fn tick_android_resume(&mut self, ctx: &Context) {
-        use std::sync::mpsc::{channel, TryRecvError};
         let state = std::mem::replace(&mut self.mobile_login.auto_resume, AutoResume::Done);
-        if !self.flag("signedOut") && self.mobile_login.session.is_some() && matches!(state, AutoResume::Unchecked) {
-            self.load_registry(ctx, Operation::Read);
-        }
-        if self.flag("signedOut") || self.mobile_login.session.is_some() {
+        if self.flag("signedOut") || !matches!(state, AutoResume::Unchecked) {
             return;
         }
-        match state {
-            AutoResume::Unchecked => {
-                let directory = self.config.as_deref();
-                let Some(store) = read_legacy_store(directory) else { return };
-                let nodes = match maintenance_nodes(directory) {
-                    Ok(nodes) => nodes,
-                    Err(message) => { self.notice = Some(message.into()); return; }
-                };
-                let Some((origin, old)) = sole_legacy(store.entries, unix_time(), &nodes) else { return };
-                let Ok(access) = legacy_access(&origin, old, directory) else { return };
-                let (send, receive) = channel();
-                let app = self.android_app.clone();
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let result = access.request(Operation::Read, &app);
-                    let _ = send.send((access, result));
-                    ctx.request_repaint();
-                });
-                self.mobile_login.auto_resume = AutoResume::Pending(receive);
-            }
-            AutoResume::Pending(receive) => match receive.try_recv() {
-                Ok((access, Ok(subscription))) => {
-                    self.mobile_login.session = Some(access);
-                    self.registry = RegistryView::Ready(subscription);
-                }
-                Ok((_, Err(error))) => {
-                    self.mobile_login.session = None;
-                    self.notice = Some(error.into());
-                },
-                Err(TryRecvError::Disconnected) => {
-                    self.notice = Some("Не удалось восстановить подписку автоматически.".into());
-                }
-                Err(TryRecvError::Empty) => {
-                    self.mobile_login.auto_resume = AutoResume::Pending(receive);
-                }
-            },
-            AutoResume::Done => (),
+        if self.mobile_login.session.is_none() {
+            let directory = self.config.as_deref();
+            let nodes = match maintenance_nodes(directory) {
+                Ok(nodes) => nodes,
+                Err(message) => { self.notice = Some(message.into()); return; }
+            };
+            let Some((origin, old)) = last_session(directory, &nodes) else { return };
+            self.mobile_login.session = legacy_access(&origin, old, directory).ok();
+        }
+        if self.mobile_login.session.is_some() {
+            self.load_registry(ctx, Operation::Read);
         }
     }
 }

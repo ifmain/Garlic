@@ -328,9 +328,18 @@ pub unsafe extern "system" fn Java_org_garlic_client_ModuleCanvas_tick(env:*mut 
 pub extern "system" fn Java_org_garlic_client_ModuleCanvas_close(_: *mut JNIEnv,_:jclass){crate::plugin_view::garlic_view_close();}
 
 #[cfg(target_os = "android")]
+pub fn save_mobile_session(files: &Path, origin: &str, key: &str) -> Result<(), StateError> {
+    let dir = files.join("garlic");
+    std::fs::create_dir_all(&dir)?;
+    let settings = Settings { config: dir.join("client.json") };
+    settings.save_key(key, vec![crate::settings::origin(origin)?])?;
+    settings.cache("active-session.json", &json!({"origin":origin.trim_end_matches('/')}))
+}
+
+#[cfg(target_os = "android")]
 pub fn run_mobile_garlic(
     fd: i32, files: &Path, origins: &[&str], ingress: bool, key: &str, device_id: &str, pem: &[u8],
-    stop: &AtomicBool, ready: &AtomicBool,
+    stop: &AtomicBool, ready: &AtomicBool, event: &(dyn Fn(&str) + Sync),
 ) -> Result<(), StateError> {
     let endpoints = origins.iter().map(|origin| crate::settings::origin(origin)).collect::<Result<Vec<_>, _>>()?;
     if endpoints.is_empty() || endpoints.iter().any(|url| !url.starts_with("https://")) {
@@ -355,17 +364,50 @@ pub fn run_mobile_garlic(
     let signal = Arc::new(AtomicBool::new(false));
     let proxy_stop = signal.clone();
     let (tx, rx) = mpsc::sync_channel(1);
+    let traffic = Arc::new(crate::metrics::Traffic::default());
+    let transport_traffic = traffic.clone();
     let worker = thread::Builder::new().name("garlic-mobile-proxy".into()).spawn(move || {
-        proxy::serve_inner(&settings, &cfg, api, "127.0.0.1:0".parse()?, proxy_stop, Some(tx), None, Some(session))
+        proxy::serve_inner(&settings, &cfg, api, "127.0.0.1:0".parse()?, proxy_stop, Some(tx), None, Some((session, Some(transport_traffic))))
     })?;
     let result = (|| -> Result<(), StateError> {
         let address = rx.recv_timeout(Duration::from_secs(10))?;
+        let started = std::time::Instant::now();
         let tun = crate::tunnel::android(fd, address)?;
-        ready.store(true, Ordering::Release);
+        event("Проверка передачи данных через Garlic");
+        let (send, receive) = mpsc::sync_channel(1);
+        thread::Builder::new().name("garlic-link-check".into()).spawn(move || {
+            let verified = reqwest::Proxy::all(format!("http://{address}"))
+                .and_then(|proxy| reqwest::blocking::Client::builder()
+                    .proxy(proxy)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(8))
+                    .build())
+                .and_then(|probe| probe.head("https://example.com/").send())
+                .is_ok_and(|r| r.status().is_success());
+            let _ = send.send(verified);
+        })?;
         while !stop.load(Ordering::Acquire) && !worker.is_finished() && tun.active() {
+            if !ready.load(Ordering::Acquire) {
+                if traffic.rx.load(Ordering::Relaxed) > 0 {
+                    ready.store(true, Ordering::Release);
+                } else if let Ok(verified) = receive.try_recv() {
+                    if verified {
+                        event("Пробный HTTPS-запрос прошёл через Garlic");
+                        ready.store(true, Ordering::Release);
+                    } else {
+                        event("Пробный HTTPS-запрос через Garlic не получил ответ");
+                    }
+                }
+            }
+            if !ready.load(Ordering::Acquire) && started.elapsed() > Duration::from_secs(20) {
+                event("За 20 секунд Android не получил входящих данных через Garlic");
+                tun.shutdown()?;
+                return Err("Garlic received no traffic".into());
+            }
             thread::sleep(Duration::from_millis(100));
         }
-        tun.shutdown()
+        tun.shutdown()?;
+        if stop.load(Ordering::Acquire) { Ok(()) } else { Err("Garlic tunnel ended".into()) }
     })();
     signal.store(true, Ordering::Release);
     ready.store(false, Ordering::Release);

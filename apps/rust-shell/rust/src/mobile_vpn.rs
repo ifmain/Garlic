@@ -94,7 +94,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
             origins.retain(|url| garlic_internal_network::maintenance::origin_available(url, &maintenance));
             if origins.is_empty() { return Err("route under maintenance".into()); }
             record("Запуск транспорта Garlic");
-            return garlic_internal_network::run_mobile_garlic(fd, files, &origins, ingress, &key, &id, &ca, &STOP, &READY).inspect_err(|_| record("Транспорт Garlic не завершил подключение или потерял канал"));
+            return garlic_internal_network::run_mobile_garlic(fd, files, &origins, ingress, &key, &id, &ca, &STOP, &READY, &record).inspect_err(|_| record("Транспорт Garlic не завершил подключение или потерял канал"));
         }
         let ingress = mode == "trust-ru";
         let reserve_only = mode == "dev";
@@ -126,13 +126,17 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
         let initial = garlic_internal_network::run_mobile_route(
             fd, &origin, &key, &ca, &id, &STOP, &READY, reserve, ingress, reserve_only, &maintenance, &record,
         );
-        let claim_unreachable = initial.as_ref().err().and_then(|e| e.downcast_ref::<reqwest::Error>())
-            .is_some_and(|e| (e.is_timeout() || e.is_connect())
-                && e.url().is_some_and(|u| u.path()=="/v1/auth/device/claim"));
-        if allow_retry && claim_unreachable && !STOP.load(Ordering::Acquire) {
+        let unreachable = initial.as_ref().err().is_some_and(|error| {
+            garlic_internal_network::trusttunnel_transport_unavailable(error.as_ref())
+                || error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+                    (error.is_timeout() || error.is_connect())
+                        && error.url().is_some_and(|u| u.path() == "/v1/auth/device/claim")
+                })
+        });
+        if allow_retry && unreachable && !STOP.load(Ordering::Acquire) {
             if let Some(alternate)=crate::control_route::alternatives(&origin).iter()
                 .find(|url| garlic_internal_network::maintenance::origin_available(url,&maintenance)) {
-                record(&format!("Повтор авторизации через {alternate}"));
+                record(&format!("Повтор подключения через {alternate}"));
                 let route=env.new_string(format!("TrustTunnel · {alternate}"))?;
                 env.set_field(&service,"route","Ljava/lang/String;",JValue::Object(&route))?;
                 return garlic_internal_network::run_mobile_route(fd,alternate,&key,&ca,&id,&STOP,&READY,

@@ -370,7 +370,7 @@ pub fn run(
             if std::env::args_os().any(|arg|arg=="--connect-system" || arg=="--connect-proxy"){
                 let proxy=std::env::args_os().any(|arg|arg=="--connect-proxy");
                 if proxy {demo.command("scope","proxy",&[]); }
-                if let Err(e)=demo.connection.toggle(proxy, &demo.route_protocol, if demo.manual { &demo.route } else { "auto" }){demo.notice=Some(e.to_string());}
+                if let Err(e)=demo.connection.toggle(proxy, &demo.route_protocol, if demo.manual { &demo.route } else { "auto" }, &demo.state["rules"]){demo.notice=Some(e.to_string());}
             }
             #[cfg(windows)]
             if demo.verify.is_none() && !demo.flag("signedOut") {
@@ -420,14 +420,15 @@ impl Demo {
         #[cfg(windows)]
         if action == "connect" {
             let proxy_only = self.text("scope") != "vpn";
-            if !proxy_only && !self.connection.running() {
-                match windows_connection::elevate_for_adapter() {
+            let needs_adapter = !proxy_only || windows_connection::has_application_routes(proxy_only, &self.state["rules"]);
+            if needs_adapter && !self.connection.running() {
+                match windows_connection::elevate_for_adapter(proxy_only) {
                     Ok(true)=>{self.leaving=true;return true},
                     Ok(false)=>{},
                     Err(e)=>{self.notice=Some(e.to_string());return false},
                 }
             }
-            if let Err(error) = self.connection.toggle(proxy_only, &self.route_protocol, if self.manual { &self.route } else { "auto" }) {self.notice=Some(error.to_string()); return false}
+            if let Err(error) = self.connection.toggle(proxy_only, &self.route_protocol, if self.manual { &self.route } else { "auto" }, &self.state["rules"]) {self.notice=Some(error.to_string()); return false}
             return true
         }
         let mut fields = Fields::from([
@@ -883,7 +884,7 @@ impl eframe::App for Demo {
                 && let Some(path) = self.updater.prompt(ctx, p, self.connection.running())
             {
                 let resume = self.connection.running().then_some(self.connection.proxy_only);
-                if self.connection.running() { let _ = self.connection.toggle(false, "", ""); }
+                if self.connection.running() { let _ = self.connection.toggle(false, "", "", &Value::Null); }
                 self.updater.restart = Some((path, resume));
                 ctx.request_repaint();
             }

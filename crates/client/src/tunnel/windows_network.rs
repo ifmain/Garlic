@@ -78,13 +78,14 @@ impl Guard {
         })
     }
 
-    pub fn enable(&mut self, bypass: impl IntoIterator<Item = Ipv4Addr>) -> Result<Egress, StateError> {
+    pub fn enable(&mut self, bypass: impl IntoIterator<Item = Ipv4Addr>, split: bool) -> Result<Egress, StateError> {
         let bypass: Vec<_> = bypass.into_iter().map(|ip| format!("{ip}/32")).collect();
         let result = apply(&json!({
             "operation": "enable",
             "owner_pid": std::process::id(),
             "gateway": tproxy_config::TUN_GATEWAY.to_string(),
-            "bypass": bypass
+            "bypass": bypass,
+            "split": split
         }))?;
         let state: Value = serde_json::from_slice(&result)?;
         let egress = serde_json::from_value(state["direct_egress"].clone());

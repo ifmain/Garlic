@@ -19,7 +19,8 @@ ring = "0.17"
 hickory-proto = "=0.26.3"
 socket2 = "0.6"
 tproxy-config = "=7.0.10"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_Networking_WinSock"] }
+ipstack = "=1.0.1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
 
 [target.'cfg(any(target_os = "android", windows))'.dependencies]
 tun = { version = "=0.8.14", features = ["async"] }

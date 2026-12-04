@@ -238,6 +238,7 @@ impl Demo {
 
 impl Demo {
     pub(super) fn registry_screen(&mut self, ui: &mut Ui) {
+        #[cfg(windows)]
         if self.page == Page::Devices {
             self.pairing_form.qr.show(
                 ui,
@@ -269,12 +270,8 @@ impl Demo {
                     ui.label(e);
                 }
             }
-            if self.page != Page::Devices {
-                ui.add_space(12.0);
-                self.pairing_form
-                    .qr
-                    .show(ui, self.palette, &self.android_app);
-            }
+            ui.add_space(12.0);
+            self.pairing_form.qr.show(ui, self.palette, &self.android_app);
             if button(
                 ui,
                 self.palette,
@@ -416,9 +413,26 @@ impl Demo {
             && self.page == Page::Devices
             && matches!(self.registry, RegistryView::Ready(_))
         {
+            #[cfg(target_os = "android")]
+            if let Ok(Some(code)) = self.vpn_activity(|env, activity| {
+                let value = env.call_method(activity, "takePairingScan", "()Ljava/lang/String;", &[])?.l()?;
+                if value.is_null() { return Ok(None); }
+                let value = jni::objects::JString::from(value);
+                Ok(Some(String::from(env.get_string(&value)?)))
+            }) {
+                self.pairing_form.code = code;
+            }
             ui.collapsing(
                 "Привязать другое устройство",
                 |ui| {
+                    #[cfg(target_os = "android")]
+                    if button(ui, p, "Сканировать QR-код", ButtonKind::Secondary).clicked()
+                        && self.vpn_activity(|env, activity| {
+                            env.call_method(activity, "scanPairingCode", "()V", &[])?.v()
+                        }).is_err()
+                    {
+                        self.notice = Some("Не удалось открыть сканирование QR-кода.".into());
+                    }
                     label(
                         ui,
                         "Введите код с экрана устройства.",

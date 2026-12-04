@@ -11,6 +11,11 @@ function Remove-OwnedState($state) {
         $allRoutes | Where-Object {$_.InterfaceIndex -eq $route.index -and $_.DestinationPrefix -eq $route.prefix -and $_.NextHop -eq $route.gateway -and $_.RouteMetric -eq 1} |
             Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
     }
+    if($state.split_address) {
+        Get-NetIPAddress -InterfaceIndex $state.split_address.index -AddressFamily IPv6 -IPAddress $state.split_address.address -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
+            Where-Object {$_.InterfaceAlias -eq 'Garlic'} |
+            Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+    }
     if($state.dns){
         if(@($state.dns.servers).Count){Set-DnsClientServerAddress -InterfaceIndex $state.dns.index -ServerAddresses @($state.dns.servers) -ErrorAction SilentlyContinue}
         else{Set-DnsClientServerAddress -InterfaceIndex $state.dns.index -ResetServerAddresses -ErrorAction SilentlyContinue}
@@ -21,7 +26,7 @@ function Remove-OwnedState($state) {
             Where-Object {$_.InterfaceAlias -eq 'Garlic'} |
             Set-NetIPInterface -AutomaticMetric $nic.automatic -InterfaceMetric $nic.metric -ErrorAction SilentlyContinue
     }
-    Clear-DnsClientCache -ErrorAction SilentlyContinue
+    if($state.dns){Clear-DnsClientCache -ErrorAction SilentlyContinue}
 }
 function Remove-StaleGarlicDnsRules {
     # Only local rules with the exact signature left by a stopped Garlic VPN.
@@ -45,17 +50,31 @@ if($taskData.operation -eq 'activate'){
     try {
         $owner=[int]($state.rule -replace '^GarlicVPN-Network-','')
         if(-not(Get-Process -Id $owner -ErrorAction SilentlyContinue)){throw 'VPN startup cancelled'}
-        if(Get-DnsClientNrptPolicy -Effective | Where-Object {$_.Namespace -contains '.'}){throw 'An existing catch-all DNS policy prevents VPN DNS ownership'}
+        if($state.dns -and (Get-DnsClientNrptPolicy -Effective | Where-Object {$_.Namespace -contains '.'})){throw 'An existing catch-all DNS policy prevents VPN DNS ownership'}
+        if($state.split_address) {
+            $address=$state.split_address
+            if(Get-NetIPAddress -InterfaceIndex $address.index -AddressFamily IPv6 -IPAddress $address.address -ErrorAction SilentlyContinue){throw 'Garlic IPv6 capture address is already assigned'}
+            New-NetIPAddress -InterfaceIndex $address.index -AddressFamily IPv6 -IPAddress $address.address -PrefixLength 128 -PolicyStore ActiveStore | Out-Null
+            $deadline=[DateTime]::UtcNow.AddSeconds(5)
+            do {
+                $ip=Get-NetIPAddress -InterfaceIndex $address.index -AddressFamily IPv6 -IPAddress $address.address -ErrorAction SilentlyContinue
+                if($ip.AddressState -eq 'Preferred'){break}
+                Start-Sleep -Milliseconds 100
+            } while([DateTime]::UtcNow -lt $deadline)
+            if($ip.AddressState -ne 'Preferred'){throw 'Garlic IPv6 capture address did not become ready'}
+        }
         foreach($route in @($state.capture_routes)){
             if(Get-NetRoute -AddressFamily $route.family -InterfaceIndex $route.index -DestinationPrefix $route.prefix -PolicyStore ActiveStore -ErrorAction SilentlyContinue){throw 'A route prevents VPN capture ownership'}
             New-NetRoute -AddressFamily $route.family -InterfaceIndex $route.index -DestinationPrefix $route.prefix -NextHop $route.gateway -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
         }
-        $dnsRoute=Find-NetRoute -RemoteIPAddress 1.1.1.1 | Where-Object {$_.CimClass.CimClassName -eq 'MSFT_NetRoute'} | Select-Object -First 1
-        if($dnsRoute.InterfaceIndex -ne $state.dns.index){throw 'Another route owns the VPN resolver path'}
-        Set-DnsClientServerAddress -InterfaceIndex $state.dns.index -ServerAddresses '1.1.1.1'
-        $dns=Add-DnsClientNrptRule -Namespace '.' -NameServers '1.1.1.1' -Comment $state.rule -PassThru
-        $state.nrpt=$dns.Name
-        Clear-DnsClientCache
+        if($state.dns) {
+            $dnsRoute=Find-NetRoute -RemoteIPAddress 1.1.1.1 | Where-Object {$_.CimClass.CimClassName -eq 'MSFT_NetRoute'} | Select-Object -First 1
+            if($dnsRoute.InterfaceIndex -ne $state.dns.index){throw 'Another route owns the VPN resolver path'}
+            Set-DnsClientServerAddress -InterfaceIndex $state.dns.index -ServerAddresses '1.1.1.1'
+            $dns=Add-DnsClientNrptRule -Namespace '.' -NameServers '1.1.1.1' -Comment $state.rule -PassThru
+            $state.nrpt=$dns.Name
+            Clear-DnsClientCache
+        }
         # If the native owner died during this child operation, a final cleanup
         # also removes writes that raced the already prepared crash watcher.
         if(-not(Get-Process -Id $owner -ErrorAction SilentlyContinue)){throw 'VPN startup cancelled'}
@@ -69,15 +88,15 @@ if($taskData.operation -eq 'disable'){
     exit 0
 }
 if($taskData.operation -ne 'enable'){throw 'Unknown network guard operation'}
-$state=@{routes=@();capture_routes=@();interfaces=@();dns=$null;rule=('GarlicVPN-Network-'+[int]$taskData.owner_pid);nrpt=$null;cleaned=('Global\GarlicVPNNetworkCleaned-'+[int]$taskData.owner_pid)}
+$state=@{routes=@();capture_routes=@();interfaces=@();dns=$null;split_address=$null;rule=('GarlicVPN-Network-'+[int]$taskData.owner_pid);nrpt=$null;cleaned=('Global\GarlicVPNNetworkCleaned-'+[int]$taskData.owner_pid)}
 function Add-OwnedRoute($family,$index,$prefix,$gateway) {
     if(Get-NetRoute -AddressFamily $family -InterfaceIndex $index -DestinationPrefix $prefix -PolicyStore ActiveStore -ErrorAction SilentlyContinue){throw ('An existing route prevents exclusive ownership: '+$prefix)}
     New-NetRoute -AddressFamily $family -InterfaceIndex $index -DestinationPrefix $prefix -NextHop $gateway -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
     $state.routes+=@(@{family=$family;index=[int]$index;prefix=$prefix;gateway=$gateway})
 }
 try {
-    if(@(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object {-not $_.Enabled}).Count -gt 0){throw 'IPv6 protection requires the Windows firewall to be enabled'}
-    if(Get-DnsClientNrptPolicy -Effective | Where-Object {$_.Namespace -contains '.'}){
+    if(-not $taskData.split -and @(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object {-not $_.Enabled}).Count -gt 0){throw 'IPv6 protection requires the Windows firewall to be enabled'}
+    if(-not $taskData.split -and (Get-DnsClientNrptPolicy -Effective | Where-Object {$_.Namespace -contains '.'})){
         Remove-StaleGarlicDnsRules
         if(Get-DnsClientNrptPolicy -Effective | Where-Object {$_.Namespace -contains '.'}){
             throw 'An existing catch-all DNS policy prevents exclusive VPN DNS ownership'
@@ -139,19 +158,25 @@ try {
         if($physicalDefault -and $physicalIndices -notcontains $original.InterfaceIndex){$original=$physicalDefault}
         Add-OwnedRoute IPv4 $original.InterfaceIndex $prefix $original.NextHop
     }
-    $firewallDeadline=[DateTime]::UtcNow.AddSeconds(20)
-    while($true){
-        if(-not(Get-Process -Id $taskData.owner_pid -ErrorAction SilentlyContinue)){throw 'VPN startup cancelled'}
-        try{
-            New-NetFirewallRule -Name $state.rule -DisplayName 'Garlic VPN IPv6 protection' -Direction Outbound -InterfaceAlias Garlic -RemoteAddress @('2000::/3','fc00::/7','fe80::/10') -Action Block -Enabled True -Profile Any | Out-Null
-            break
-        }catch{
-            if($_.FullyQualifiedErrorId -notlike '*0x80070057*' -or [DateTime]::UtcNow -ge $firewallDeadline){throw}
-            Start-Sleep -Milliseconds 250
+    if($taskData.split) {
+        $splitAddress='fd47:6172:6c69:63::'+('{0:x}' -f ([int]$taskData.owner_pid -band 65535))
+        if(Get-NetIPAddress -InterfaceIndex $nic6.InterfaceIndex -AddressFamily IPv6 -IPAddress $splitAddress -ErrorAction SilentlyContinue){throw 'Garlic IPv6 capture address is already assigned'}
+        $state.split_address=@{index=[int]$nic6.InterfaceIndex;address=$splitAddress}
+    } else {
+        $firewallDeadline=[DateTime]::UtcNow.AddSeconds(20)
+        while($true){
+            if(-not(Get-Process -Id $taskData.owner_pid -ErrorAction SilentlyContinue)){throw 'VPN startup cancelled'}
+            try{
+                New-NetFirewallRule -Name $state.rule -DisplayName 'Garlic VPN IPv6 protection' -Direction Outbound -InterfaceAlias Garlic -RemoteAddress @('2000::/3','fc00::/7','fe80::/10') -Action Block -Enabled True -Profile Any | Out-Null
+                break
+            }catch{
+                if($_.FullyQualifiedErrorId -notlike '*0x80070057*' -or [DateTime]::UtcNow -ge $firewallDeadline){throw}
+                Start-Sleep -Milliseconds 250
+            }
         }
+        $oldDns=Get-DnsClientServerAddress -InterfaceIndex $nic4.InterfaceIndex -AddressFamily IPv4
+        $state.dns=@{index=[int]$nic4.InterfaceIndex;servers=@($oldDns.ServerAddresses | Where-Object {$_})}
     }
-    $oldDns=Get-DnsClientServerAddress -InterfaceIndex $nic4.InterfaceIndex -AddressFamily IPv4
-    $state.dns=@{index=[int]$nic4.InterfaceIndex;servers=@($oldDns.ServerAddresses | Where-Object {$_})}
     foreach($prefix in @('::/1','8000::/1')){$state.capture_routes+=@(@{family='IPv6';index=[int]$nic6.InterfaceIndex;prefix=$prefix;gateway='::'})}
     foreach($prefix in @('0.0.0.0/1','128.0.0.0/1')){$state.capture_routes+=@(@{family='IPv4';index=[int]$nic4.InterfaceIndex;prefix=$prefix;gateway=$gateway.IPAddressToString})}
     # The watcher knows the entire cleanup plan before capture is activated.

@@ -143,7 +143,7 @@ try {
                 $packageName = "Garlic-$releaseVersion-alpha-Android-Upgrade.apk"
             }
             $xml.DocumentElement.SetAttribute('package',$applicationId)
-            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'60') | Out-Null
+            $xml.DocumentElement.SetAttribute('versionCode',$androidNs,'61') | Out-Null
             $xml.DocumentElement.SetAttribute('versionName',$androidNs,$(if ($AndroidUpgradeCandidate) { $releaseVersion } else { "$releaseVersion-alpha" })) | Out-Null
             $xml.DocumentElement.application.provider.SetAttribute('authorities',$androidNs,($applicationId + '.updates')) | Out-Null
             $xml.DocumentElement.application.SetAttribute('label',$androidNs,$appLabel) | Out-Null
@@ -155,13 +155,22 @@ try {
         $classes=Join-Path $scratch 'classes'
         $dex=Join-Path $scratch 'dex'
         New-Item -ItemType Directory -Path $classes,$dex |Out-Null
+        $zxing = Join-Path $scratch 'zxing-core-3.5.4.jar'
+        Run 'curl.exe' @('--fail','--silent','--show-error','--retry','2','--max-time','35',
+            'https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.4/core-3.5.4.jar','--output',$zxing)
+        if ((Get-FileHash -LiteralPath $zxing -Algorithm SHA256).Hash -ne
+            '71DE5D89341B5FCF5DD89DA7F44E84D825D0E084CDF3EC77C9ABE26B0F0CEB13') {
+            throw 'ZXing dependency checksum mismatch'
+        }
         $sources=@(Get-ChildItem (Join-Path $rust 'java') -Recurse -Filter '*.java' | ForEach-Object FullName)
-        Run (Join-Path $env:JAVA_HOME 'bin/javac.exe') (@('-encoding','UTF-8','--release','8','-classpath',$androidPlatform,'-d',$classes)+$sources)
+        Run (Join-Path $env:JAVA_HOME 'bin/javac.exe') (@('-encoding','UTF-8','--release','8','-classpath',("$androidPlatform;$zxing"),'-d',$classes)+$sources)
         $classfiles=@(Get-ChildItem $classes -Recurse -Filter '*.class' | ForEach-Object FullName)
-        Run (Join-Path $androidTools 'd8.bat') (@('--release','--min-api','26','--lib',$androidPlatform,'--output',$dex)+$classfiles)
+        Run (Join-Path $androidTools 'd8.bat') (@('--release','--min-api','26','--lib',$androidPlatform,'--output',$dex,$zxing)+$classfiles)
         $archive = [IO.Compression.ZipFile]::Open($unsigned, [IO.Compression.ZipArchiveMode]::Update)
         try {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path $dex 'classes.dex'),'classes.dex') | Out-Null
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,
+                (Join-Path $rust 'assets/ZXing-LICENSE.txt'),'licenses/ZXing-LICENSE.txt') | Out-Null
             foreach ($abi in $androidTargets.Keys) {
                 $library = Join-Path $env:CARGO_TARGET_DIR "$($androidTargets[$abi])/release/libgarlic_demo.so"
                 [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $library,

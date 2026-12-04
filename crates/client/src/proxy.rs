@@ -720,7 +720,7 @@ pub(crate) fn serve_inner(
     stop: Arc<AtomicBool>,
     ready: Option<std::sync::mpsc::SyncSender<SocketAddr>>,
     tunnel_ready: Option<Arc<AtomicBool>>,
-    selected_session: Option<crate::settings::SavedSession>,
+    selected_session: Option<(crate::settings::SavedSession, Option<Arc<Traffic>>)>,
 ) -> Result<(), StateError> {
     if !address.ip().is_loopback() {
         return Err("this client proxy accepts a loopback bind address".into());
@@ -735,6 +735,8 @@ pub(crate) fn serve_inner(
     }) {
         return Err("invalid relay exit ID".into());
     }
+    let traffic = selected_session.as_ref().and_then(|(_, traffic)| traffic.clone()).unwrap_or_default();
+    let selected_session = selected_session.map(|(session, _)| session);
     let sessions = if selected_session.is_none() { Some(route_sessions(settings)?) } else { None };
     let mut endpoints = vec![];
     for (kind, urls) in [
@@ -797,7 +799,7 @@ pub(crate) fn serve_inner(
         active: 0.into(),
         address: listener.local_addr()?,
         metrics: Metrics::default(),
-        traffic: Arc::default(),
+        traffic,
     });
     let generation = settings.stop_generation()?;
     crate::journal::write(&settings.config, "proxy_ready", "");

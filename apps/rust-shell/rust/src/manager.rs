@@ -57,7 +57,8 @@ pub struct State {
     memberships: Vec<String>,
     journal: VecDeque<(u64, String)>,
     device_sequence: usize,
-
+    #[cfg(windows)]
+    rules_path: Option<std::path::PathBuf>,
 }
 
 impl State {
@@ -94,10 +95,29 @@ impl State {
             memberships: Vec::new(),
             journal: VecDeque::new(),
             device_sequence: 0,
-
+            #[cfg(windows)]
+            rules_path: None,
         };
         state.record("Запуск менеджера");
         state
+    }
+
+    #[cfg(windows)]
+    pub fn desktop() -> io::Result<Self> {
+        let config = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| io::Error::other("LOCALAPPDATA is unavailable"))?
+            .join("Garlic Demo");
+        std::fs::create_dir_all(&config)?;
+        let path = config.join("application-rules.json");
+        let mut state = Self::new(false);
+        match garlic_state::read::<BTreeMap<String, String>>(&path) {
+            Ok(rules) => state.data["rules"] = json!(rules),
+            Err(error) if error.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => (),
+            Err(error) => return Err(io::Error::other(error)),
+        }
+        state.rules_path = Some(path);
+        Ok(state)
     }
 
     pub fn set_theme(&mut self, theme: &str) {
@@ -266,22 +286,58 @@ impl State {
                 {
                     return Err("Укажите имя пакета Android");
                 }
-                let rules = self.data["rules"].as_object_mut().unwrap();
-                let key = rules
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case(name))
-                    .map(String::as_str)
-                    .unwrap_or(name)
-                    .to_owned();
-                if action == "remove-rule" {
-                    rules.remove(&key);
-                } else {
+                #[cfg(windows)]
+                if self.rules_path.is_some() && (
+                    !std::path::Path::new(name).is_absolute() ||
+                    !std::path::Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                ) {
+                    return Err("Укажите полный путь к EXE");
+                }
+                let policy = if action == "rule" {
                     let policy = field("policy");
                     check(policy, &["vpn", "direct"])?;
-                    if !rules.contains_key(&key) && rules.len() >= 32 {
-                        return Err("Слишком много правил");
+                    Some(policy)
+                } else {
+                    None
+                };
+                let update = |rules: &mut BTreeMap<String, String>| {
+                    let key = rules.keys().find(|k| k.eq_ignore_ascii_case(name))
+                        .cloned().unwrap_or_else(|| name.to_owned());
+                    if let Some(policy) = policy {
+                        if !rules.contains_key(&key) && rules.len() >= 32 {
+                            return Err("Слишком много правил");
+                        }
+                        rules.insert(key, policy.to_owned());
+                    } else {
+                        rules.remove(&key);
                     }
-                    rules.insert(key, json!(policy));
+                    Ok(())
+                };
+                #[cfg(windows)]
+                if let Some(path) = self.rules_path.as_ref() {
+                    let next = garlic_state::edit_or_create(path, || Ok(BTreeMap::new()), |rules| {
+                        update(rules)?;
+                        Ok(rules.clone())
+                    }).map_err(|error| {
+                        if error.to_string() == "Слишком много правил" {
+                            "Слишком много правил"
+                        } else {
+                            "Не удалось сохранить правила приложений"
+                        }
+                    })?;
+                    self.data["rules"] = json!(next);
+                } else {
+                    let mut next = serde_json::from_value(self.data["rules"].clone())
+                        .map_err(|_| "Некорректный список правил приложений")?;
+                    update(&mut next)?;
+                    self.data["rules"] = json!(next);
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut next = serde_json::from_value(self.data["rules"].clone())
+                        .map_err(|_| "Некорректный список правил приложений")?;
+                    update(&mut next)?;
+                    self.data["rules"] = json!(next);
                 }
             }
             "room-create" => {

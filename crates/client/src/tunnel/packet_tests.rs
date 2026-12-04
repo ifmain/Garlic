@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, UdpSocket};
 
 /// A TUN read returns one IP datagram. Stream sockets can merge successive
 /// writes, which would incorrectly drop a packet at the IP-stack boundary.
-struct PacketDevice(UdpSocket);
+pub(super) struct PacketDevice(pub(super) UdpSocket);
 impl AsyncRead for PacketDevice {
     fn poll_read(
         self: Pin<&mut Self>,

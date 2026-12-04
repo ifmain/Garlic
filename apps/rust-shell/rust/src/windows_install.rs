@@ -18,6 +18,9 @@ const FILES: &[&str] = &[
     "garlic-snapshot-reader.exe",
     "wintun.dll",
     "vcruntime140.dll",
+    "garlic_internal_network.dll",
+    "libunwind.dll",
+    "stable.release",
 ];
 const LICENSES: &[&str] = &[
     "Device-Stack-NOTICE.txt",
@@ -34,15 +37,15 @@ fn invalid() -> io::Error {
     )
 }
 
-fn parts(version: &str) -> Option<[u16; 3]> {
-    let v: [u16; 3] = version
-        .split('.')
-        .map(str::parse)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?
-        .try_into()
-        .ok()?;
-    (version == format!("{}.{}.{}", v[0], v[1], v[2])).then_some(v)
+fn parts(version: &str) -> Option<[u16; 4]> {
+    let v: Vec<u16> = version.split('.').map(str::parse).collect::<Result<_, _>>().ok()?;
+    let canonical = v.iter().map(u16::to_string).collect::<Vec<_>>().join(".");
+    if version != canonical { return None; }
+    match v.as_slice() {
+        [a,b,c] => Some([*a,*b,*c,0]),
+        [a,b,c,d] => Some([*a,*b,*c,*d]),
+        _ => None,
+    }
 }
 
 fn root() -> io::Result<PathBuf> {
@@ -88,7 +91,7 @@ fn real_child(path: &Path, is_dir: bool) -> io::Result<()> {
 
 fn older_dir(root: &Path, version: &str) -> io::Result<PathBuf> {
     let number = parts(version).ok_or_else(invalid)?;
-    if number < [0, 9, 33] || number >= parts(env!("CARGO_PKG_VERSION")).unwrap() {
+    if number < [0, 9, 17, 0] || number >= parts(env!("CARGO_PKG_VERSION")).unwrap() {
         return Err(invalid());
     }
     real_child(root, true)?;
@@ -109,11 +112,11 @@ fn powershell(script: &str) -> io::Result<Command> {
     Ok(cmd)
 }
 
-pub fn prepare() -> io::Result<Option<String>> {
+pub fn prepare() -> io::Result<Vec<String>> {
     let root = root()?;
     let executable = match current(&root) {
         Ok(path) => path,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(Vec::new()),
     };
     let code = r#"$ErrorActionPreference='Stop'
 $shell=New-Object -ComObject WScript.Shell
@@ -122,7 +125,7 @@ $link=$shell.CreateShortcut($path)
 $previous=$link.TargetPath
 if ($previous -and (Test-Path -LiteralPath $previous -PathType Leaf)) {
   $parent=Split-Path $previous -Parent
-  if ((Split-Path $parent -Parent) -eq $env:GARLIC_BETA_ROOT -and (Split-Path $parent -Leaf) -match '^\d+\.\d+\.\d+$' -and [version](Split-Path $parent -Leaf) -gt [version]$env:GARLIC_BETA_VERSION) {exit 0}
+  if ((Split-Path $parent -Parent) -eq $env:GARLIC_BETA_ROOT -and (Split-Path $parent -Leaf) -match '^\d+\.\d+\.\d+(\.\d+)?$' -and [version](Split-Path $parent -Leaf) -gt [version]$env:GARLIC_BETA_VERSION) {exit 0}
 }
 $link.TargetPath=$env:GARLIC_BETA_EXE
 $link.WorkingDirectory=Split-Path $env:GARLIC_BETA_EXE -Parent
@@ -136,73 +139,91 @@ $link.Save()"#;
     if !status.success() {
         return Err(io::Error::other("не удалось создать ярлык Garlic Beta"));
     }
-    let previous = fs::read_dir(&root)?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let version = entry.file_name().into_string().ok()?;
-            let dir = older_dir(&root, &version).ok()?;
-            FILES[..3]
-                .iter()
-                .all(|file| real_child(&dir.join(file), false).is_ok())
-                .then(|| (parts(&version).unwrap(), version))
-        })
-        .max()
-        .map(|(_, version)| version);
-    Ok(previous)
+    previous_versions(&root)
 }
 
-pub(crate) fn clean(version: &str) -> io::Result<()> {
+fn known_installation(dir: &Path) -> bool {
+    [EXE, "garlic-internal-network.exe"].iter()
+        .all(|file| real_child(&dir.join(file), false).is_ok())
+        && ["GarlicManager.exe", "garlic_internal_network.dll"].iter()
+            .any(|file| real_child(&dir.join(file), false).is_ok())
+}
+
+fn previous_versions(root: &Path) -> io::Result<Vec<String>> {
+    let mut previous: Vec<_> = fs::read_dir(root)?.filter_map(Result::ok)
+        .filter_map(|entry| {
+            let version = entry.file_name().into_string().ok()?;
+            let dir = older_dir(root, &version).ok()?;
+            known_installation(&dir).then(|| (parts(&version).unwrap(), version))
+        }).collect();
+    previous.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(previous.into_iter().map(|(_, version)| version).collect())
+}
+
+pub(crate) fn clean(versions: &[String]) -> io::Result<()> {
     let root = root()?;
     let executable = current(&root)?;
-    let old_exe = older_dir(&root, version)?.join(EXE);
+    if versions.is_empty() || versions.iter().any(|version| parts(version).is_none()) {
+        return Err(invalid());
+    }
     let code = r#"$ErrorActionPreference='Stop'
+$versions = @($env:GARLIC_BETA_OLD.Split(' '))
 try {
- $result=Start-Process -FilePath $env:GARLIC_BETA_EXE -ArgumentList @('--remove-old-installation',$env:GARLIC_BETA_OLD) -Verb RunAs -Wait -PassThru
+ $argsList = @('--remove-old-installations') + $versions
+ $result=Start-Process -FilePath $env:GARLIC_BETA_EXE -ArgumentList $argsList -Verb RunAs -Wait -PassThru
 } catch {exit 5}
-if ($result.ExitCode -ne 0) {exit $result.ExitCode}
+$targets=@(foreach($version in $versions) {
+ $path=Join-Path (Join-Path $env:GARLIC_BETA_ROOT $version) 'Garlic.exe'
+ if(!(Test-Path -LiteralPath $path -PathType Leaf)){ $path }
+})
 $shell=New-Object -ComObject WScript.Shell
 foreach ($folder in @([Environment]::GetFolderPath('Programs'),[Environment]::GetFolderPath('DesktopDirectory'))) {
- foreach ($name in @('Garlic.lnk','Garlic Alpha.lnk')) {
+ foreach ($name in @('Garlic.lnk','Garlic Alpha.lnk','Garlic Beta.lnk')) {
   $path=Join-Path $folder $name
-  if ((Test-Path -LiteralPath $path -PathType Leaf) -and $shell.CreateShortcut($path).TargetPath -eq $env:GARLIC_BETA_OLD_EXE) {
+  if ((Test-Path -LiteralPath $path -PathType Leaf) -and $targets -contains $shell.CreateShortcut($path).TargetPath) {
    Remove-Item -LiteralPath $path -Force
   }
  }
-}"#;
-    let exit = powershell(code)?
-        .env("GARLIC_BETA_EXE", executable)
-        .env("GARLIC_BETA_OLD", version)
-        .env("GARLIC_BETA_OLD_EXE", old_exe)
-        .status()?;
+}
+exit $result.ExitCode"#;
+    let exit = powershell(code)?.env("GARLIC_BETA_EXE", executable)
+        .env("GARLIC_BETA_OLD", versions.join(" ")).env("GARLIC_BETA_ROOT", root).status()?;
     match exit.code() {
         Some(0) => Ok(()),
-        Some(3) => Err(io::Error::other(
-            "закройте предыдущую версию Garlic и повторите",
-        )),
-        Some(5) => Err(io::Error::other("Windows не подтвердила удаление")),
-        _ => Err(io::Error::other("не удалось удалить старые файлы Garlic")),
+        Some(3) => Err(io::Error::other("Некоторые старые версии ещё работают. Закройте их перед очисткой.")),
+        Some(5) => Err(io::Error::other("Windows не подтвердила очистку")),
+        _ => Err(io::Error::other("Не удалось полностью очистить старые версии Garlic")),
     }
 }
 
 /// Runs only after the user approves cleanup and Windows grants elevation.
-pub fn remove_old_installation(version: &str) -> i32 {
-    let checked = (|| {
-        let root = root()?;
-        current(&root)?;
-        older_dir(&root, version)
-    })();
-    let Ok(dir) = checked else { return 2 };
-    match remove_known_files(&dir) {
-        Ok(()) => 0,
-        Err(err)
-            if err
-                .raw_os_error()
-                .is_some_and(|code| matches!(code, 32 | 33)) =>
-        {
-            3
+pub fn remove_old_installations(versions: &[String]) -> i32 {
+    let Ok(root) = root() else { return 2 };
+    if versions.is_empty() || current(&root).is_err() { return 2 }
+    let directories: io::Result<Vec<_>> = versions.iter().filter_map(|version| {
+        if let Ok(dir) = older_dir(&root, version) {
+            match fs::symlink_metadata(dir.join(EXE)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                _ => Some(known_installation(&dir).then_some(dir).ok_or_else(invalid)),
+            }
+        } else if parts(version).is_some_and(|number| number >= [0, 9, 17, 0]
+            && number < parts(env!("CARGO_PKG_VERSION")).unwrap())
+            && !root.join(version).exists() {
+            None
+        } else { Some(Err(invalid())) }
+    }).collect();
+    let Ok(directories) = directories else { return 2 };
+    let mut result = 0;
+    for dir in directories {
+        match remove_known_files(&dir) {
+            Ok(()) => (),
+            Err(err) if err.raw_os_error().is_some_and(|code| matches!(code, 32 | 33)) => {
+                result=3.max(result);
+            }
+            Err(_) => result=4,
         }
-        Err(_) => 4,
     }
+    result
 }
 
 fn remove_known_files(dir: &Path) -> io::Result<()> {
@@ -220,7 +241,7 @@ fn remove_known_files(dir: &Path) -> io::Result<()> {
             .share_mode(0)
             .open(path)?;
     }
-    for path in paths {
+    for path in paths.into_iter().rev() {
         fs::remove_file(path)?;
     }
     for folder in [&licenses, dir] {
@@ -238,6 +259,26 @@ fn remove_known_files(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_all_supported_older_installations() {
+        let temp = tempfile::tempdir().unwrap();
+        for (version, companion) in [
+            ("0.9.19.1", "garlic_internal_network.dll"),
+            ("0.9.37", "GarlicManager.exe"),
+            (env!("CARGO_PKG_VERSION"), "GarlicManager.exe"),
+        ] {
+            let path = temp.path().join(version);
+            fs::create_dir(&path).unwrap();
+            for file in [EXE, "garlic-internal-network.exe", companion] {
+                fs::write(path.join(file), b"program").unwrap();
+            }
+        }
+        let unrelated = temp.path().join("0.9.36");
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join(EXE), b"unrelated").unwrap();
+        assert_eq!(previous_versions(temp.path()).unwrap(), ["0.9.37", "0.9.19.1"]);
+    }
 
     #[test]
     fn a_locked_binary_keeps_previous_installation_intact() {

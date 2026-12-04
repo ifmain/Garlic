@@ -251,6 +251,8 @@ pub use trusttunnel::mobile::{run as run_android_trusttunnel, run_with_reserve a
 #[cfg(target_os = "android")]
 pub use trusttunnel::mobile::run_mobile_route;
 #[cfg(target_os = "android")]
+pub use garlic_trusttunnel::transport_unavailable as trusttunnel_transport_unavailable;
+#[cfg(target_os = "android")]
 pub use trusttunnel::mobile::run_routed_with_events as run_android_trusttunnel_with_events;
 #[cfg(target_os = "android")]
 pub use proxy::{AndroidHttpsReserve, AndroidReserveApproval, ProtectSocket, ANDROID_RESERVE_APPROVAL_FILE};
@@ -258,6 +260,6 @@ pub use proxy::{AndroidHttpsReserve, AndroidReserveApproval, ProtectSocket, ANDR
 pub use proxy::{AndroidReserveSigner, ReserveProofChallenge, SignedReserveProof};
 
 #[cfg(target_os="android")]
-pub use android::run_mobile_garlic;
+pub use android::{run_mobile_garlic, save_mobile_session};
 #[cfg(target_os="android")]
 pub use tunnel::android_meter;

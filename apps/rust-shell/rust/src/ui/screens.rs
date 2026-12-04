@@ -5,7 +5,7 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("vpn", "VPN"),
     ("both", "Виртуальная сеть и VPN"),
 ];
-const POLICIES: &[(&str, &str)] = &[("vpn", "Всегда через VPN"), ("direct", "Всегда напрямую")];
+const POLICIES: &[(&str, &str)] = &[("vpn", "Через Garlic"), ("direct", "Напрямую")];
 
 #[cfg(any(windows, target_os = "android"))]
 fn route_hint<'a>(country: &str, protocol: &str, hint: &'a str, maintenance: &[String]) -> (std::borrow::Cow<'a, str>, bool) {
@@ -866,7 +866,7 @@ impl Demo {
             section(ui, p, "Правила приложений");
             label(
                 ui,
-                "Без правила приложение следует состоянию VPN",
+                "В режиме «Локальный прокси» выбранные приложения идут через Garlic. Остальные подключаются напрямую. Правила применяются при следующем подключении.",
                 14.0,
                 p.muted,
                 false,

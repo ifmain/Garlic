@@ -1081,6 +1081,7 @@ dependencies = [
  "garlic-trusttunnel",
  "garlic-updates",
  "hickory-proto",
+ "ipstack",
  "jni-sys",
  "reqwest",
  "ring",

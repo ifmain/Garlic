@@ -11,48 +11,63 @@ use zeroize::Zeroizing;
 static INITIALIZE: Mutex<()> = Mutex::new(());
 const INSTALLATION_SIGNING_LABEL: &[u8] = b"Garlic Android installation Ed25519 seed v1\0";
 
+fn system_property(name: &std::ffi::CStr) -> Option<String> {
+    unsafe extern "C" {
+        fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> std::ffi::c_int;
+    }
+    let mut buffer = [0u8; 92]; // Android NDK PROP_VALUE_MAX.
+    let len = unsafe { __system_property_get(name.as_ptr(), buffer.as_mut_ptr().cast()) };
+    let value = std::str::from_utf8(buffer.get(..usize::try_from(len).ok()?)?).ok()?.trim();
+    readable_model(value).then(|| value.to_owned())
+}
+
+fn readable_model(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || name.eq_ignore_ascii_case("unknown")
+        || name.chars().any(char::is_control) {
+        return false;
+    }
+    let token = name.split_whitespace().next_back().unwrap_or_default();
+    let digits = token.bytes().filter(u8::is_ascii_digit).count();
+    let letters = token.bytes().filter(u8::is_ascii_alphabetic).count();
+    !(token.len() >= 5 && digits >= 2 && letters > 0
+        && token.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        && (digits >= 3 || token.starts_with("SM-") || token.starts_with("XT")))
+}
+
 pub(super) fn model_name(app: &AndroidApp) -> String {
-    fn read(app: &AndroidApp) -> Option<String> {
+    let marketing = [
+        c"ro.product.marketname",
+        c"ro.product.vendor.marketname",
+        c"ro.config.marketing_name",
+        c"ro.product.odm.marketname",
+    ].into_iter().find_map(system_property);
+    if let Some(name) = marketing {
+        return name;
+    }
+    let build = (|| {
         let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.ok()?;
         let mut env = vm.attach_current_thread().ok()?;
-        let result = env.with_local_frame(12, |env| -> jni::errors::Result<String> {
-            let device_name = (|| -> jni::errors::Result<Option<String>> {
-                let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
-                let resolver = env.call_method(&activity, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?.l()?;
-                let key = env.new_string("device_name")?;
-                let obj = env.call_static_method("android/provider/Settings$Global", "getString",
-                    "(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;",
-                    &[JValue::Object(&resolver), JValue::Object(&key)])?.l()?;
-                if obj.is_null() { return Ok(None); }
-                let name: String = env.get_string(&jni::objects::JString::from(obj))?.into();
-                let name = name.trim();
-                Ok((!name.is_empty() && !name.eq_ignore_ascii_case("unknown")
-                    && name.len() <= 128 && !name.chars().any(char::is_control))
-                    .then(|| name.to_owned()))
-            })();
-            match device_name {
-                Ok(Some(name)) => return Ok(name),
-                Err(_) => env.exception_clear()?,
-                Ok(None) => {}
-            }
+        let result = env.with_local_frame(4, |env| -> jni::errors::Result<(String, String)> {
             let field = |env: &mut JNIEnv, id| -> jni::errors::Result<String> {
                 let obj = env.get_static_field("android/os/Build", id, "Ljava/lang/String;")?.l()?;
                 let text = jni::objects::JString::from(obj);
                 Ok(env.get_string(&text)?.into())
             };
-            let model = field(env, "MODEL")?;
-            let brand = field(env, "MANUFACTURER")?;
-            let model = model.trim();
-            let brand = brand.trim();
-            Ok(if brand.is_empty() || brand.eq_ignore_ascii_case("unknown") || model.to_lowercase().starts_with(&brand.to_lowercase()) {
-                model.to_owned()
-            } else if model.is_empty() || model.eq_ignore_ascii_case("unknown") { brand.to_owned() }
-            else { format!("{brand} {model}") })
+            Ok((field(env, "MANUFACTURER")?, field(env, "MODEL")?))
         });
         if result.is_err() { let _ = env.exception_clear(); }
-        result.ok().filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown") && s.len() <= 128 && !s.chars().any(char::is_control))
+        result.ok()
+    })();
+    let Some((brand, model)) = build else { return "Android".into() };
+    let brand = brand.trim();
+    let model = model.trim();
+    if readable_model(model) {
+        if !readable_model(brand) || model.to_lowercase().starts_with(&brand.to_lowercase()) {
+            return model.into();
+        }
+        return format!("{brand} {model}");
     }
-    read(app).unwrap_or_else(|| "Android".into())
+    if readable_model(brand) { brand.into() } else { "Android".into() }
 }
 
 pub(super) fn signing_key(app: &AndroidApp) -> Result<SigningKey, &'static str> {

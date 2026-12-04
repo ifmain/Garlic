@@ -114,10 +114,12 @@ fn serve_desktop(rt: tokio::runtime::Runtime, routes: Routes, host: String, star
     rt.block_on(async {
         let listener=TcpListener::bind(("127.0.0.1",0)).await?;
         let addr=listener.local_addr()?;
-        let ready=Arc::new(AtomicBool::new(proxy_only));
-        let adapter = if proxy_only { None } else {
-            Some(crate::tunnel::windows_with_reserve(addr, bypass, ready.clone(), egress)?)
-        };
+        let applications=crate::tunnel::Applications::load(proxy_only)?;
+        let capture=!proxy_only || applications.enabled();
+        let ready=Arc::new(AtomicBool::new(!capture));
+        let adapter = if capture {
+            Some(crate::tunnel::windows_with_apps(addr, bypass, ready.clone(), egress, applications)?)
+        } else { None };
         let task = tokio::spawn(serve_routes(listener, Arc::new(routes)));
         let mut announced=false;
         let mut renewal=tokio::time::interval(Duration::from_secs(8));

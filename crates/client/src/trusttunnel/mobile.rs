@@ -125,7 +125,10 @@ pub fn run_mobile_route(
             event(&format!("Авторизация подтверждена за {} мс", started.elapsed().as_millis()));
             started = std::time::Instant::now();
             stage = "Поиск адреса выходного узла";
-            let addresses=match addresses { Some(peers) => peers, None => tokio::net::lookup_host((host.as_str(),9445)).await?.collect() };
+            let addresses = match addresses {
+                Some(peers) => peers,
+                None => tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host((host.as_str(), 9445))).await??.collect(),
+            };
             let endpoint=Arc::new(Endpoint{
                 http3:false,host,addresses,roots,
                 creds:Credentials{username:if token.is_empty(){"garlic".into()}else{token.clone()},password:key.into()},
@@ -165,6 +168,10 @@ pub fn run_mobile_route(
                         else { "ошибка ответа координатора".into() }
                     } else if error.is::<tokio::time::error::Elapsed>() {
                         "тайм-аут соединения".into()
+                    } else if error.is::<std::io::Error>() && stage == "Поиск адреса выходного узла" {
+                        "DNS не вернул адрес".into()
+                    } else if garlic_trusttunnel::transport_unavailable(error.as_ref()) {
+                        "сетевой канал недоступен".into()
                     } else { "этап не завершён".into() };
                     event(&format!("{stage} — {reason} за {} мс", started.elapsed().as_millis()));
                     return Err(error);

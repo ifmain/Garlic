@@ -160,6 +160,7 @@ impl PairingQr {
             let modules = texture.size()[0] as f32;
             let scale = (ui.available_width().min(300.0) / modules).floor().max(1.0);
             ui.image((texture.id(), Vec2::splat(modules * scale)));
+            ui.label("Отсканируйте код на телефоне с подпиской.");
             ui.label(format!("Код действует ещё {} с", payload.expires_at - now));
             if button(ui, p, "Скопировать код", ButtonKind::Quiet).clicked() {
                 #[cfg(windows)]
@@ -179,7 +180,7 @@ impl PairingQr {
             if let Some(message) = self.message {
                 ui.label(message);
             }
-            if button(ui, p, "Показать QR этого устройства", ButtonKind::Secondary).clicked()
+            if button(ui, p, "Показать код для привязки", ButtonKind::Secondary).clicked()
             {
                 self.start(
                     ctx,

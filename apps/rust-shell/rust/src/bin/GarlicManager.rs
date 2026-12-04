@@ -11,5 +11,9 @@ fn main() -> io::Result<()> {
         let _ = io::stdin().read(&mut [0]);
         std::process::exit(0);
     });
-    serve(listener, session, State::new(false))
+    #[cfg(windows)]
+    let state = State::desktop()?;
+    #[cfg(not(windows))]
+    let state = State::new(false);
+    serve(listener, session, state)
 }
