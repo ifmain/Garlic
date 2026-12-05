@@ -52,9 +52,30 @@ fn event_name(event: &str) -> &str {
         "snapshot" => "Статистика",
         "flow_open_failed" => "Не удалось открыть поток",
         "flow_relay_failed" => "Поток оборвался",
+        "transport_probe_failed" => "Туннель не прошёл проверку связи",
+        "reconnect_attempt" => "Повторное подключение",
         "proxy_error" => "Ошибка подключения",
         "proxy_stopped" => "Подключение завершилось",
         _ => "Событие подключения",
+    }
+}
+
+fn reason(code: &str) -> &str {
+    match code {
+        "timeout" => "тайм-аут",
+        "tunnel_unresponsive" => "туннель перестал отвечать",
+        "tunnel_stopped" => "транспорт остановился",
+        "trust_access_recheck" | "device_in_use" => "нужно обновить сессию устройства",
+        "device_not_authorized" => "доступ устройства отозван",
+        "device_limit_reached" => "достигнут лимит устройств",
+        "subscription_expired" => "истёк срок подписки",
+        "connection_reset" => "соединение сброшено",
+        "unexpected_eof" => "сервер закрыл соединение",
+        "service_unavailable" => "сервер временно недоступен",
+        "destination_connect_failed" => "выход не смог открыть соединение с сайтом",
+        "connection_refused" => "соединение отклонено",
+        "unclassified" => "причина не определена",
+        _ => code,
     }
 }
 
@@ -70,16 +91,25 @@ pub(super) fn line(row: &Value) -> String {
         _ => "",
     };
     if !stage.is_empty() { line.push_str(&format!(" · {stage}")); }
-    for field in [&data["protocol"], &data["route"]["origin"], &data["code"]] {
+    for field in [&data["protocol"], &data["route"]["origin"], &data["host"]] {
         if let Some(text) = field.as_str() { line.push_str(&format!(" · {text}")); }
     }
+    if let Some(code) = data["code"].as_str() { line.push_str(&format!(" · {}", reason(code))); }
+    if let Some(attempt) = data["attempt"].as_u64() { line.push_str(&format!(" · попытка {attempt}")); }
     if let Some(ms) = data["duration_ms"].as_u64() { line.push_str(&format!(" · {ms} мс")); }
     if data["success"] == false && data["code"].is_null() { line.push_str(" · ошибка"); }
     if event == "snapshot" {
         let value = |name| data[name].as_u64().unwrap_or(0);
         line.push_str(&format!(" · ↓ {} Б · ↑ {} Б", value("rx_bytes"), value("tx_bytes")));
         if data.get("total_streams").is_some() {
-            line.push_str(&format!(" · потоков {}/{} · ошибок {}",value("active_streams"),value("total_streams"),value("failed_streams")));
+            line.push_str(&format!(" · потоков {}/{} · сбоев потоков за сеанс {}",
+                value("active_streams"),value("total_streams"),value("failed_streams")));
+            if let Some(counts) = data["error_counts"].as_object().filter(|counts| !counts.is_empty()) {
+                let summary = counts.iter().filter_map(|(code, count)| {
+                    Some(format!("{} ×{}", reason(code), count.as_u64()?))
+                }).collect::<Vec<_>>().join(", ");
+                if !summary.is_empty() { line.push_str(&format!(" · {summary}")); }
+            }
         }
         if let Some(ping) = data["ping_ms"].as_u64() { line.push_str(&format!(" · {ping} мс")); }
     }

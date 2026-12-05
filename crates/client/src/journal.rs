@@ -45,7 +45,37 @@ pub fn connection(event: &'static str, fields: Value) {
 
 pub fn phase<T>(stage: &'static str, started: Instant, result: &Result<T, garlic_state::StateError>) {
     connection("startup_phase", json!({"stage":stage,"duration_ms":started.elapsed().as_millis() as u64,
-        "success":result.is_ok(),"code":result.as_ref().err().map(|error| reason(&error.to_string()))}));
+        "success":result.is_ok(),"code":result.as_ref().err().map(failure_code)}));
+}
+
+pub fn failure_code(error: &garlic_state::StateError) -> &'static str {
+    let text = error.to_string();
+    if let Some(device) = error.downcast_ref::<crate::DeviceAccessError>() {
+        return match device {
+            crate::DeviceAccessError::NotAuthorized => "device_not_authorized",
+            crate::DeviceAccessError::InUse => "device_in_use",
+            crate::DeviceAccessError::LimitReached => "device_limit_reached",
+            crate::DeviceAccessError::SubscriptionExpired => "subscription_expired",
+        };
+    }
+    if let Some(status) = error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) {
+        return match status.as_u16() {
+            401 => "unauthorized",
+            402 => "subscription_expired",
+            403 => "forbidden",
+            409 => "conflict",
+            429 => "rate_limited",
+            500..=599 => "service_unavailable",
+            _ => "http_error",
+        };
+    }
+    if error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        && text.contains("TrustTunnel authentication rejected") {
+        // The exit uses HTTP 407 for both invalid leases and authority outages.
+        // Only a new authenticated claim can distinguish the two.
+        return "trust_access_recheck";
+    }
+    reason(&text)
 }
 
 pub fn route(origin: &str, via: &str) -> Value {
@@ -60,6 +90,20 @@ pub fn reason(message: &str) -> &'static str {
         ("device_not_authorized", "device_not_authorized"),
         ("device_limit_reached", "device_limit_reached"),
         ("device_in_use", "device_in_use"),
+        ("trusttunnel health check failed", "tunnel_unresponsive"),
+        ("unexpectedly stopped", "tunnel_stopped"),
+        ("tunnel ended unexpectedly", "tunnel_stopped"),
+        ("trusttunnel session ended", "tunnel_stopped"),
+        ("missing or expired trusttunnel session", "missing_session"),
+        ("no saved session", "missing_session"),
+        ("no current garlic session", "missing_session"),
+        ("no valid user session", "missing_session"),
+        ("missing approved device reserve", "invalid_reserve"),
+        ("reserve approval", "invalid_reserve"),
+        ("unsupported trusttunnel entry route", "invalid_configuration"),
+        ("unsupported route country", "invalid_configuration"),
+        ("unsupported transport", "invalid_configuration"),
+        ("402", "subscription_expired"),
         ("open_unavailable", "open_unavailable"), ("destination refused", "destination_connect_failed"),
         ("only one usage of each socket address", "proxy_port_in_use"), ("os error 10048", "proxy_port_in_use"),
         ("no authenticated trusttunnel route", "no_eligible_route"), ("under maintenance", "maintenance"),

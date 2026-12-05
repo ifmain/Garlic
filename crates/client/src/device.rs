@@ -42,6 +42,7 @@ pub enum DeviceAccessError {
     NotAuthorized,
     InUse,
     LimitReached,
+    SubscriptionExpired,
 }
 
 impl std::fmt::Display for DeviceAccessError {
@@ -50,6 +51,7 @@ impl std::fmt::Display for DeviceAccessError {
             Self::NotAuthorized => "device_not_authorized",
             Self::InUse => "HTTP 409: device_in_use",
             Self::LimitReached => "device_limit_reached",
+            Self::SubscriptionExpired => "subscription_expired",
         })
     }
 }
@@ -62,6 +64,7 @@ impl DeviceAccessError {
             (403, "device_not_authorized") | (409, "invalid_device_binding") => Some(Self::NotAuthorized),
             (409, "device_in_use") => Some(Self::InUse),
             (409, "device_limit_reached") => Some(Self::LimitReached),
+            (402, _) => Some(Self::SubscriptionExpired),
             _ => None,
         }
     }

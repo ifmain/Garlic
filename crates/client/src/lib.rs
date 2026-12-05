@@ -12,6 +12,7 @@ pub mod maintenance;
 mod journal;
 #[cfg(target_os = "android")]
 pub use journal::{begin as begin_connection_journal, connection as connection_event, finish as finish_connection_journal, reason as connection_error_code};
+pub use journal::failure_code as connection_failure_code;
 pub use jobs::run_job_cli;
 mod proxy;
 mod plugin_view;
@@ -61,16 +62,12 @@ pub fn run(args: &[&str]) -> Result<Value, StateError> {
         if let Some((protocol, scope)) = managed {
             let version = std::env::var(garlic_client_logic::diagnostics::VERSION_ENV).unwrap_or_default();
             journal::begin(path.into(), &version, protocol, scope);
+            if let Some(attempt) = std::env::var("GARLIC_RECONNECT_ATTEMPT").ok().and_then(|value| value.parse::<u32>().ok()) {
+                journal::connection("reconnect_attempt", json!({"attempt":attempt,"protocol":protocol}));
+            }
             let result = run_inner(args);
             if let Err(error) = &result {
-                let code = match error.downcast_ref::<DeviceAccessError>() {
-                    Some(error) => match error {
-                        DeviceAccessError::NotAuthorized => "device_not_authorized",
-                        DeviceAccessError::InUse => "device_in_use",
-                        DeviceAccessError::LimitReached => "device_limit_reached",
-                    },
-                    None => journal::reason(&error.to_string()),
-                };
+                let code = journal::failure_code(error);
                 println!("{}", json!({"state":"error","code":code}));
                 journal::connection("proxy_error", json!({"code":code}));
             }

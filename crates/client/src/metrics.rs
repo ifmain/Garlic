@@ -49,6 +49,11 @@ impl Metrics {
     pub fn failed(&self) {
         self.failed.fetch_add(1, Ordering::Relaxed);
     }
+    pub fn stream_failed(&self, code: &'static str) {
+        let mut recent = self.recent.lock().unwrap();
+        *recent.errors.entry(code.into()).or_default() += 1;
+        self.failed();
+    }
     pub fn snapshot(&self, traffic: &Traffic) -> Value {
         let recent = self.recent.lock().unwrap();
         json!({

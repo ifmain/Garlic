@@ -69,6 +69,17 @@ pub fn retry_allowed(message: Option<&str>) -> bool {
     .any(|reason| lower.contains(reason))
 }
 
+pub fn reconnect_allowed(code: &str) -> bool {
+    !matches!(code, "device_not_authorized" | "device_limit_reached" |
+        "unauthorized" | "forbidden" | "subscription_expired" |
+        "tls_certificate" | "permission" | "wintun" | "proxy_port_in_use" |
+        "missing_session" | "invalid_configuration" | "invalid_reserve")
+}
+
+pub fn reconnect_delay(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((1u64 << attempt.min(5)).min(30))
+}
+
 /// The two literal fragments are recovered from the native core's format string.
 pub fn generate_pac(proxy_address: &std::net::SocketAddr) -> String {
     include_str!("proxy.pac.template").replace("{proxy_address}", &proxy_address.to_string())

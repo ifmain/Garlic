@@ -69,6 +69,31 @@ struct Routes {
 }
 
 impl Routes {
+    #[cfg(any(windows, target_os = "android"))]
+    async fn check_ordinary(&self, misses: &mut u8) -> Result<(), StateError> {
+        let Some(endpoint) = self.ordinary.as_ref().filter(|_| self.reserve.is_none()) else { return Ok(()); };
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            match endpoint.session().await? {
+                Session::H2(session) => session.check().await,
+                Session::H3(session) => session.check().await,
+            }
+        }).await.unwrap_or_else(|error| Err(error.into()));
+        match result {
+            Ok(()) => { *misses = 0; Ok(()) }
+            Err(error) => {
+                *misses = misses.saturating_add(1);
+                let code = crate::journal::failure_code(&error);
+                crate::journal::connection("transport_probe_failed", json!({
+                    "code":code,"consecutive":*misses,"host":endpoint.host,
+                }));
+                if *misses < 3 { return Ok(()); }
+                if code == "trust_access_recheck" { return Err(error); }
+                if !garlic_trusttunnel::transport_unavailable(error.as_ref()) { return Err(error); }
+                Err(io::Error::new(io::ErrorKind::TimedOut, "TrustTunnel health check failed").into())
+            }
+        }
+    }
+
     fn ordinary_only(endpoint: Arc<Endpoint>) -> Self {
         Self {
             ordinary: Some(endpoint),
@@ -353,8 +378,9 @@ async fn serve_stream(socket: TcpStream, routes: Arc<Routes>) -> Result<(), Stat
     let tunnel = match routes.open_tcp(&dest).await {
         Ok(tunnel) => tunnel,
         Err(e) => {
-            routes.metrics.failed();
-            crate::journal::connection("flow_open_failed",json!({"code":crate::journal::reason(&e.to_string())}));
+            let code = crate::journal::failure_code(&e);
+            routes.metrics.stream_failed(code);
+            crate::journal::connection("flow_open_failed",json!({"code":code}));
             let refused: &[u8] = if socks {
                 &[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]
             } else {
@@ -388,8 +414,9 @@ async fn serve_stream(socket: TcpStream, routes: Arc<Routes>) -> Result<(), Stat
     };
     match tokio::io::copy_bidirectional(&mut local, &mut tunnel).await {
         Err(e) if e.kind() != io::ErrorKind::ConnectionReset => {
-            routes.metrics.failed();
-            crate::journal::connection("flow_relay_failed",json!({"code":crate::journal::reason(&e.to_string())}));
+            let code = crate::journal::reason(&e.to_string());
+            routes.metrics.stream_failed(code);
+            crate::journal::connection("flow_relay_failed",json!({"code":code}));
             Err(e.into())
         }
         Ok((tx, rx)) => {

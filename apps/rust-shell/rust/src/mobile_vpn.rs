@@ -43,6 +43,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
     id: JString,
     dir: JString,
     mode: JString,
+    attempt: jint,
 ) -> jint {
     let run = || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let origin: String = env.get_string(&origin)?.into();
@@ -74,6 +75,9 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
         garlic_internal_network::begin_connection_journal(
             files.join(garlic_client_logic::diagnostics::FILE), env!("CARGO_PKG_VERSION"), protocol, "system",
         );
+        if attempt > 0 {
+            garlic_internal_network::connection_event("reconnect_attempt", serde_json::json!({"attempt":attempt,"protocol":protocol}));
+        }
         let vm = env.get_java_vm()?;
         let logger = env.new_global_ref(&service)?;
         let record = |message: &str| {
@@ -164,10 +168,12 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
         initial
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-    if let Ok(Err(error)) = &result {
+    let failure = if let Ok(Err(error)) = &result {
+        let code = garlic_internal_network::connection_failure_code(error);
         garlic_internal_network::connection_event("proxy_error",
-            serde_json::json!({"code":garlic_internal_network::connection_error_code(&error.to_string())}));
-    }
+            serde_json::json!({"code":code}));
+        Some(code)
+    } else { None };
     garlic_internal_network::finish_connection_journal(matches!(&result, Ok(Ok(()))));
     READY.store(false, Ordering::Release);
     match result {
@@ -176,6 +182,9 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
             Some(garlic_internal_network::DeviceAccessError::NotAuthorized) => -2,
             Some(garlic_internal_network::DeviceAccessError::InUse) => -3,
             Some(garlic_internal_network::DeviceAccessError::LimitReached) => -4,
+            Some(garlic_internal_network::DeviceAccessError::SubscriptionExpired) => -5,
+            None if matches!(failure, Some("unauthorized" | "forbidden" | "missing_session")) => -2,
+            None if failure.is_some_and(|code| !garlic_client_logic::reconnect_allowed(code)) => -5,
             None => -1,
         },
         _ => -1,

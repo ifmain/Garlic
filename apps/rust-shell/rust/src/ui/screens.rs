@@ -210,7 +210,7 @@ impl Demo {
             let reauthorize = false;
             #[cfg(target_os="android")]
             let title = if reauthorize { "Устройство не авторизовано" } else {
-                match status {1=>"Разрешение Android",2=>"Подключение…",3=>"VPN подключён",4=>"Отключение…",-1|-3|-4=>"Сбой подключения",_=>"VPN отключён"}
+                match status {1=>"Разрешение Android",2=>"Подключение…",3=>"VPN подключён",4=>"Отключение…",5=>"Переподключение…",-1|-3|-4=>"Сбой подключения",_=>"VPN отключён"}
             };
             #[cfg(target_os = "android")]
             let failure = match status {

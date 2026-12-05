@@ -25,7 +25,12 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
     }
     let mut chosen = None;
     let mut ordinary_blocked = false;
+    let mut access_denial = None;
     let takeover = std::env::var("GARLIC_TAKEOVER_DEVICE").as_deref() == Ok("1");
+    if let Some(attempt) = std::env::var("GARLIC_RECONNECT_ATTEMPT").ok().and_then(|value| value.parse::<usize>().ok()) {
+        let len = cfg.storage_urls.len();
+        if len > 0 { cfg.storage_urls.rotate_left(attempt % len); }
+    }
     for (i, origin) in cfg.storage_urls.iter().enumerate() {
         // A node must pass all checks on its own; never reuse another node's lease or CA.
         let try_origin = || -> Result<Arc<Endpoint>, StateError> {
@@ -55,7 +60,7 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
                 current: Mutex::new(None),
             });
             let started = std::time::Instant::now();
-            let warmup = rt.block_on(async {
+            let warmup: Result<_, StateError> = rt.block_on(async {
                 // Bound the entire probe, including the HTTP/2 upgrade.
                 tokio::time::timeout(Duration::from_secs(10), async {
                     let Session::H2(session) = endpoint.session().await? else {
@@ -65,7 +70,7 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
                     drop(session.open_udp().await?);
                     Ok::<_, StateError>(())
                 })
-                .await?
+                .await.unwrap_or_else(|error| Err(error.into()))
             });
             crate::journal::phase("transport_warmup", started, &warmup);
             warmup?;
@@ -85,6 +90,9 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
                 // not authorization to go around that ordinary route.
                 ordinary_blocked |= !garlic_trusttunnel::transport_unavailable(error.as_ref())
                     && !error.downcast_ref::<reqwest::Error>().is_some_and(|err| err.is_timeout());
+                if matches!(crate::journal::failure_code(&error), "unauthorized" | "forbidden" | "subscription_expired" | "tls_certificate") {
+                    access_denial = Some(error);
+                }
             }
         }
     }
@@ -99,6 +107,12 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
         let host = rt.block_on(reserve.startup_host())?;
         (Routes::with_reserve(None, reserve.clone()), host, "personal-https-reserve", reserve.egress())
     } else {
+        if let Some(error) = access_denial { return Err(error); }
+        if !cfg.storage_urls.iter().any(|origin| sessions.entries.get(origin)
+            .is_some_and(|session| !session.token.is_empty() && session.expires_at > crate::settings::time()))
+        {
+            return Err("missing or expired TrustTunnel session".into());
+        }
         return Err("no authenticated TrustTunnel route is available".into());
     };
     serve_desktop(rt, routes, host, startup_route, proxy_only, bypass, egress, Some(devices))
@@ -139,6 +153,9 @@ fn serve_desktop(rt: tokio::runtime::Runtime, routes: Routes, host: String, star
         let mut announced=false;
         let mut renewal=tokio::time::interval(Duration::from_secs(8));
         let mut samples=tokio::time::interval(Duration::from_secs(10));
+        let mut health=tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(10), Duration::from_secs(10));
+        let mut misses=0;
+        let mut transport_error = None;
         let mut authorization = None;
         while !stop.load(Ordering::Acquire) && !task.is_finished() && adapter.as_ref().is_none_or(|a| a.active()) {
             if !announced && ready.load(Ordering::Acquire) {
@@ -148,6 +165,12 @@ fn serve_desktop(rt: tokio::runtime::Runtime, routes: Routes, host: String, star
             tokio::select! {
                 _=samples.tick(), if crate::journal::enabled()=>{
                     crate::journal::connection("snapshot", routes.metrics.snapshot(&routes.traffic));
+                }
+                _=health.tick()=>{
+                    if let Err(error) = routes.check_ordinary(&mut misses).await {
+                        transport_error = Some(error);
+                        break;
+                    }
                 }
                 _=renewal.tick(), if devices.is_some()=>{
                     if let Some(devices) = devices.clone() {
@@ -161,6 +184,7 @@ fn serve_desktop(rt: tokio::runtime::Runtime, routes: Routes, host: String, star
         task.abort();
         if let Some(adapter)=adapter {adapter.shutdown()?;}
         if let Some(error) = authorization { return Err(error.into()); }
+        if let Some(error) = transport_error { return Err(error); }
         if !stop.load(Ordering::Acquire) {return Err("TrustTunnel unexpectedly stopped".into())}
         Ok(json!({"state":"stopped"}))
     })

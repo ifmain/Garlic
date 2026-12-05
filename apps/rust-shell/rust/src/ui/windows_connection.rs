@@ -3,7 +3,16 @@ use std::{
     os::windows::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
+    time::{Duration, Instant},
 };
+
+#[derive(Clone)]
+struct Request {
+    proxy_only: bool,
+    protocol: String,
+    country: String,
+    rules: serde_json::Value,
+}
 
 #[derive(Default)]
 pub(super) struct Connection {
@@ -15,8 +24,11 @@ pub(super) struct Connection {
     pub(super) proxy_only: bool,
     pub(super) failed: bool,
     pub(super) authorization_required: bool,
-    proxy_port_in_use: bool,
-    failure_reason: Option<String>,
+    request: Option<Request>,
+    retry_at: Option<Instant>,
+    retry_count: u32,
+    ready_at: Option<Instant>,
+    failure_code: Option<String>,
 }
 
 impl Connection {
@@ -27,6 +39,8 @@ impl Connection {
             "Отключение…"
         } else if self.host.is_some() {
             "Подключено"
+        } else if self.request.is_some() && self.retry_count > 0 {
+            "Переподключение…"
         } else if self.child.is_some() {
             "Подключение…"
         } else {
@@ -34,7 +48,7 @@ impl Connection {
         }
     }
     pub(super) fn running(&self) -> bool {
-        self.child.is_some()
+        self.child.is_some() || self.request.is_some()
     }
     pub(super) fn toggle(&mut self, proxy_only: bool, protocol: &str, country: &str, rules: &serde_json::Value) -> std::io::Result<()> {
         #[cfg(debug_assertions)]
@@ -43,25 +57,44 @@ impl Connection {
                 let _=writeln!(log,"toggle running={}",self.running());
             }
         }
-        if let Some(child) = self.child.as_mut() {
-            if let Some(mut input) = child.stdin.take() {
-                let _ = input.write_all(b"stop\n");
+        if self.running() {
+            self.request = None;
+            self.retry_at = None;
+            if let Some(child) = self.child.as_mut() {
+                if let Some(mut input) = child.stdin.take() {
+                    let _ = input.write_all(b"stop\n");
+                }
+                self.stopping = true;
             }
             self.host = None;
-            self.stopping = true;
             return Ok(());
         }
+        let request = Request { proxy_only, protocol: protocol.into(), country: country.into(), rules: rules.clone() };
+        self.retry_count = 0;
+        self.start(&request)?;
+        self.request = Some(request);
+        Ok(())
+    }
+
+    fn start(&mut self, request: &Request) -> std::io::Result<()> {
+        let proxy_only = request.proxy_only;
+        let protocol = request.protocol.as_str();
+        let country = request.country.as_str();
         let path = std::env::current_exe()?.with_file_name("garlic-internal-network.exe");
         let mut command = Command::new(&path);
         command.env(garlic_client_logic::WINDOWS_LOCAL_PROXY_ENV, "1");
         command.env_remove("GARLIC_TAKEOVER_DEVICE");
+        command.env_remove("GARLIC_RECONNECT_ATTEMPT");
+        if self.retry_count > 0 {
+            command.env("GARLIC_RECONNECT_ATTEMPT", self.retry_count.to_string());
+        }
         if let Some(directory) = std::env::var_os("LOCALAPPDATA") {
             use garlic_client_logic::diagnostics;
             command.env(diagnostics::PATH_ENV, std::path::PathBuf::from(directory).join("Garlic Demo").join(diagnostics::FILE))
                 .env(diagnostics::VERSION_ENV, env!("CARGO_PKG_VERSION"));
         }
-        if has_application_routes(proxy_only, rules) {
-            command.env("GARLIC_PROXY_APP_RULES", rules.to_string());
+        if has_application_routes(proxy_only, &request.rules) {
+            command.env("GARLIC_PROXY_APP_RULES", request.rules.to_string());
         } else {
             command.env_remove("GARLIC_PROXY_APP_RULES");
         }
@@ -103,36 +136,29 @@ impl Connection {
         });
         self.updates = Some(recv);
         self.proxy_only = proxy_only;
-        self.proxy_port_in_use = false;
         self.failed = false;
         self.authorization_required = false;
-        self.failure_reason = None;
+        self.failure_code = None;
+        self.ready_at = None;
         self.child = Some(child);
         Ok(())
     }
-    pub(super) fn poll(&mut self) -> Option<String> {
+    fn read_updates(&mut self) {
+        let mut closed = false;
         if let Some(rx) = &self.updates {
             loop {
                 match rx.try_recv() {
                     Ok(line) => {
                         if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
-                            if event["state"] == "error" && event["code"] == "proxy_port_in_use" {
-                                self.proxy_port_in_use = true;
-                            }
                             if !self.stopping && event["state"] == "error" && event["code"] == "device_not_authorized" {
                                 self.authorization_required = true;
                                 self.host = None;
                             }
                             if !self.stopping && event["state"] == "error" {
-                                let message = match event["code"].as_str() {
-                                    Some("device_in_use") => Some("Сервер отклонил сессию устройства. Повторите подключение."),
-                                    Some("device_limit_reached") => Some("Достигнут лимит привязанных устройств подписки."),
-                                    Some("no_eligible_route") => Some("TrustTunnel не нашёл доступный маршрут. Подробности в журнале."),
-                                    Some("wintun" | "permission") => Some("Windows не смогла создать сетевой адаптер."),
-                                    _ => None,
-                                };
-                                if let Some(message) = message {
-                                    self.failure_reason = Some(message.into());
+                                if let Some(code) = event["code"].as_str() {
+                                    if self.failure_code.as_deref().is_none_or(garlic_client_logic::reconnect_allowed) {
+                                        self.failure_code = Some(code.into());
+                                    }
                                 }
                             }
                             if !self.stopping && event["state"] == "ready" {
@@ -140,27 +166,109 @@ impl Connection {
                                     self.protocol = "Резерв HTTPS".into();
                                 }
                                 self.host = event["host"].as_str().map(str::to_owned);
+                                self.ready_at = Some(Instant::now());
                             }
                         }
                     }
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => { closed = true; break; }
                 }
             }
         }
+        if closed { self.updates = None; }
+    }
+
+    pub(super) fn poll(&mut self) -> Option<String> {
+        if let Some(retry_at) = self.retry_at {
+            if Instant::now() >= retry_at {
+                self.retry_at = None;
+                let request = self.request.clone()?;
+                if let Err(error) = self.start(&request) {
+                    self.request = None;
+                    self.failed = true;
+                    return Some(error.to_string());
+                }
+            }
+            return None;
+        }
+        self.read_updates();
         let status = self.child.as_mut()?.try_wait().ok()??;
+        self.read_updates();
+        // The reader can receive the final authorization error after the process exits.
+        if self.updates.is_some() { return None; }
         self.child = None;
         self.host = None;
-        self.updates = None;
-        let failed = !self.stopping && !status.success();
-        self.failed = failed;
-        self.stopping = false;
-        (failed && !self.authorization_required).then(|| if self.proxy_port_in_use {
-            format!("Локальный прокси не запустился. Адрес {} уже занят.", garlic_client_logic::WINDOWS_LOCAL_PROXY)
-        } else if let Some(reason) = self.failure_reason.take() {
-            reason
-        } else {
-            "Не удалось подключиться. Подробности в журнале.".into()
-        })
+        if std::mem::take(&mut self.stopping) || status.success() {
+            self.request = None;
+            return None;
+        }
+        if self.request.is_none() {
+            return None;
+        }
+        let code = self.failure_code.take().unwrap_or_default();
+        if garlic_client_logic::reconnect_allowed(&code) {
+            if self.ready_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(30)) { self.retry_count = 0; }
+            self.retry_at = Some(Instant::now() + garlic_client_logic::reconnect_delay(self.retry_count));
+            self.retry_count = self.retry_count.saturating_add(1);
+            return None;
+        }
+        self.request = None;
+        self.failed = true;
+        match code.as_str() {
+            "device_not_authorized" => None,
+            "device_limit_reached" => Some("Достигнут лимит привязанных устройств подписки.".into()),
+            "unauthorized" | "forbidden" | "missing_session" => Some("Сервер отклонил вход. Проверьте подписку.".into()),
+            "subscription_expired" => Some("Срок подписки истёк.".into()),
+            "wintun" | "permission" => Some("Windows не смогла создать сетевой адаптер.".into()),
+            "tls_certificate" => Some("Не удалось проверить сертификат VPN-сервера.".into()),
+            "proxy_port_in_use" => Some(format!("Локальный прокси не запустился. Адрес {} уже занят.", garlic_client_logic::WINDOWS_LOCAL_PROXY)),
+            _ => Some("Не удалось подключиться. Подробности в журнале.".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finished_worker(code: &str, status: i32) -> Connection {
+        let program = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+        let child = Command::new(program).args(["/d", "/c", "exit", &status.to_string()])
+            .creation_flags(0x08000000).spawn().unwrap();
+        let (send, receive) = mpsc::channel();
+        send.send(serde_json::json!({"state":"error","code":code}).to_string()).unwrap();
+        drop(send);
+        let mut connection = Connection {
+            child: Some(child),
+            request: Some(Request { proxy_only: true, protocol: "trust".into(),
+                country: "auto".into(), rules: serde_json::Value::Null }),
+            updates: Some(receive),
+            ..Default::default()
+        };
+        connection.child.as_mut().unwrap().wait().unwrap();
+        connection
+    }
+
+    #[test]
+    fn expired_device_session_retries_and_can_be_cancelled() {
+        let mut connection = finished_worker("device_in_use", 1);
+        assert!(connection.poll().is_none());
+        assert!(connection.retry_at.is_some());
+        assert!(connection.running());
+        connection.toggle(true, "", "", &serde_json::Value::Null).unwrap();
+        assert!(connection.retry_at.is_none());
+        assert!(!connection.running());
+    }
+
+    #[test]
+    fn revocation_and_clean_stop_do_not_restart() {
+        let mut denied = finished_worker("device_not_authorized", 1);
+        denied.poll();
+        assert!(denied.authorization_required);
+        assert!(!denied.running());
+        let mut stopped = finished_worker("", 0);
+        stopped.poll();
+        assert!(!stopped.running());
     }
 }
 

@@ -326,6 +326,13 @@ impl Api {
                 if let Some(error) = crate::DeviceAccessError::from_response(status.as_u16(), &bytes) {
                     return Err(error.into());
                 }
+                if path.starts_with("/v1/auth/device/") {
+                    match status.as_u16() {
+                        401 | 403 => return Err(crate::DeviceAccessError::NotAuthorized.into()),
+                        402 => return Err(crate::DeviceAccessError::SubscriptionExpired.into()),
+                        _ => {}
+                    }
+                }
             }
             let value = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
             let detail = value["error"]

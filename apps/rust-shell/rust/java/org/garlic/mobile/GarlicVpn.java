@@ -14,6 +14,9 @@ public class GarlicVpn extends VpnService {
     static final int QUERY = 1, STOP = 2, ACKNOWLEDGE_AUTHORIZATION = 3;
     private static final int AUTHORIZATION_REQUIRED = -2;
     private static final int DEVICE_IN_USE = -3;
+    private static final int DEVICE_LIMIT = -4;
+    private static final int CONFIGURATION_ERROR = -5;
+    private static final int RECONNECTING = 5;
     private Thread worker;
     private volatile String route = "";
     private final android.os.Messenger control = new android.os.Messenger(new android.os.Handler(android.os.Looper.getMainLooper(), message -> {
@@ -35,16 +38,21 @@ public class GarlicVpn extends VpnService {
     private static native void halt();
     private static native boolean ready();
     private static native int updateProxyPort();
-    private native int runTunnel(int fd, String origin, String key, String device, String directory, String mode);
-    private boolean stopping;
-    static int status() {return phase == 2 && ready() ? 3 : phase;}
+    private native int runTunnel(int fd, String origin, String key, String device, String directory, String mode, int attempt);
+    private volatile boolean stopping;
+    private final Object retrySignal = new Object();
+    private volatile long readyAt;
+    static int status() {
+        int current = phase;
+        return (current == 2 || current == RECONNECTING) && ready() ? 3 : current;
+    }
     private static native long trafficBytes(boolean download);
     private static native String protocol();
     private final android.os.Handler ticker = new android.os.Handler(android.os.Looper.getMainLooper());
     private String selected = "", previousText = "";
     private long lastTime, lastDown, lastUp;
-    private long reportAt, reportDown, reportUp, startedAt;
-    private boolean reportedReady;
+    private long reportAt, reportDown, reportUp, reportedStart = -1;
+    private volatile long startedAt;
     private static String rate(long count, long elapsed) {
         double perSecond = 1000.0 * count / elapsed;
         if (perSecond < 1024) return Math.round(perSecond) + " Б/с";
@@ -68,13 +76,14 @@ public class GarlicVpn extends VpnService {
             String current = protocol();
             String title = current == null || current.isEmpty() ? selected : current;
             String detail = status() == 3 ? "↓ " + rate(down - lastDown, elapsed) + "   ↑ " + rate(up - lastUp, elapsed)
-                : (stopping ? "Отключение…" : "Подключение…");
+                : (stopping ? "Отключение…" : phase == RECONNECTING ? "Переподключение…" : "Подключение…");
             if (!(title + detail).equals(previousText)) {
                 getSystemService(NotificationManager.class).notify(17, notification(title, detail));
                 previousText = title + detail;
             }
-            if (status() == 3 && !reportedReady) {
-                reportedReady = true;
+            if (status() == 3 && reportedStart != startedAt) {
+                reportedStart = startedAt;
+                readyAt = now;
                 event(title + " готов за " + (now - startedAt) + " мс · " + route);
                 reportAt = now;
                 reportDown = down;
@@ -127,18 +136,16 @@ public class GarlicVpn extends VpnService {
                     if (tun == null) event("Android не разрешил создать VPN");
                     else {
                         event("Android создал TUN");
-                        outcome = runTunnel(tun.getFd(), request[0], request[1], id, getFilesDir().getAbsolutePath(), request[2]);
+                        outcome = keepConnected(tun.getFd(), request, id);
                         if (outcome == AUTHORIZATION_REQUIRED)
                             event("Устройство не авторизовано. Требуется повторный вход.");
-                        else if (outcome == DEVICE_IN_USE)
-                            event("Подписка используется на другом устройстве.");
-                        else if (outcome < 0)
-                            event("Соединение с выходным узлом завершилось с ошибкой");
+                        else if (outcome == DEVICE_LIMIT)
+                            event("Достигнут лимит привязанных устройств.");
                     }
                 }
             } catch (Exception error) { event("Ошибка Android: "+error.getClass().getSimpleName());
             } finally {
-                final int finalPhase = outcome == AUTHORIZATION_REQUIRED || outcome == DEVICE_IN_USE ? outcome : -1;
+                final int finalPhase = outcome == AUTHORIZATION_REQUIRED || outcome == DEVICE_LIMIT ? outcome : -1;
                 new android.os.Handler(getMainLooper()).post(() -> {
                     ticker.removeCallbacks(sample);
                     worker = null;
@@ -153,7 +160,7 @@ public class GarlicVpn extends VpnService {
         previousText = "";
         lastDown = trafficBytes(true); lastUp = trafficBytes(false); lastTime = android.os.SystemClock.elapsedRealtime();
         startedAt = lastTime;
-        reportedReady = false;
+        reportedStart = -1;
         worker.start();
         ticker.post(sample);
         return START_NOT_STICKY;
@@ -161,7 +168,43 @@ public class GarlicVpn extends VpnService {
     private void event(String message) {
         VpnJournal.record(this, message);
     }
-    void end() {stopping = true; phase = 4; halt();}
+
+    private int keepConnected(int fd, String[] request, String device) throws InterruptedException {
+        int attempt = 0;
+        int failures = 0;
+        String directory = getFilesDir().getAbsolutePath();
+        while (!stopping) {
+            long started = android.os.SystemClock.elapsedRealtime();
+            startedAt = started;
+            phase = attempt == 0 ? 2 : RECONNECTING;
+            int outcome = runTunnel(fd, request[0], request[1], device, directory, request[2], attempt);
+            if (stopping) return 0;
+            if (outcome == AUTHORIZATION_REQUIRED || outcome == DEVICE_LIMIT || outcome == CONFIGURATION_ERROR) return outcome;
+            long lastReady = readyAt;
+            if (lastReady >= started && android.os.SystemClock.elapsedRealtime() - lastReady >= 30000) failures = 0;
+            int delay = Math.min(30, 1 << Math.min(failures++, 5));
+            if (outcome == DEVICE_IN_USE) event("Временная сессия устройства отклонена. Запрашиваем новую.");
+            event("Связь прервана. Повтор через " + delay + " с.");
+            phase = RECONNECTING;
+            synchronized (retrySignal) {
+                long deadline = android.os.SystemClock.elapsedRealtime() + delay * 1000L;
+                while (!stopping) {
+                    long remaining = deadline - android.os.SystemClock.elapsedRealtime();
+                    if (remaining <= 0) break;
+                    retrySignal.wait(remaining);
+                }
+            }
+            attempt++;
+        }
+        return 0;
+    }
+
+    void end() {
+        stopping = true;
+        phase = 4;
+        halt();
+        synchronized (retrySignal) { retrySignal.notifyAll(); }
+    }
     @Override public void onRevoke() {end(); super.onRevoke();}
     @Override public void onDestroy() {
         ticker.removeCallbacks(sample);

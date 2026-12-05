@@ -216,6 +216,7 @@ pub fn run_mobile_route(
                             crate::DeviceAccessError::NotAuthorized => "устройство не авторизовано",
                             crate::DeviceAccessError::InUse => "сервер отклонил сессию устройства",
                             crate::DeviceAccessError::LimitReached => "достигнут лимит привязанных устройств",
+                            crate::DeviceAccessError::SubscriptionExpired => "срок подписки истёк",
                         }.into()
                     } else if let Some(http) = error.downcast_ref::<reqwest::Error>() {
                         if let Some(code) = http.status() { format!("HTTP {}",code.as_u16()) }
@@ -250,7 +251,10 @@ pub fn run_mobile_route(
         let mut last_renew=std::time::Instant::now();
         let mut renew=tokio::time::interval(Duration::from_secs(10));
         let mut samples=tokio::time::interval(Duration::from_secs(10));
+        let mut health=tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(10), Duration::from_secs(10));
+        let mut misses=0;
         let mut authorization_error = None;
+        let mut transport_error = None;
         while tunnel.active() && !server.is_finished() && !stop.load(Ordering::Acquire) {
             tokio::select! {
                 _=samples.tick()=>{
@@ -259,18 +263,24 @@ pub fn run_mobile_route(
                     sample["tx_bytes"] = json!(crate::android_meter::bytes(false));
                     crate::journal::connection("snapshot",sample);
                 }
+                _=health.tick()=>{
+                    if let Err(error) = routes.check_ordinary(&mut misses).await {
+                        transport_error = Some(error);
+                        break;
+                    }
+                }
                 _=renew.tick(),if !token.is_empty()=>{
                     let reply=client.post(url.join("/v1/auth/device/renew")?).bearer_auth(key).json(&json!({"token":token})).send().await;
                     match reply {
                         Ok(r) if r.status().is_success()=>last_renew=std::time::Instant::now(),
-                        Ok(r) if matches!(r.status().as_u16(),401|403|409)=>{
+                        Ok(r) if matches!(r.status().as_u16(),401|402|403|409)=>{
                             event(&format!("Продление доступа устройства — HTTP {}",r.status().as_u16()));
-                            authorization_error = check_device_reply(r).await.err()
-                                .filter(|error| error.is::<crate::DeviceAccessError>());
+                            authorization_error = check_device_reply(r).await.err();
                             break;
                         }
                         _ if last_renew.elapsed() >= Duration::from_secs(55)=>{
                             event("Продление доступа устройства — координатор не подтвердил продление за 55 секунд");
+                            transport_error = Some(io::Error::new(io::ErrorKind::TimedOut, "device renewal timed out").into());
                             break;
                         }
                         _=>{}
@@ -284,6 +294,7 @@ pub fn run_mobile_route(
         server.abort();
         tunnel.shutdown()?;
         if let Some(error) = authorization_error { return Err(error); }
+        if let Some(error) = transport_error { return Err(error); }
         if !stop.load(Ordering::Acquire){return Err("TrustTunnel session ended".into())}
         Ok(())
         }.await;
