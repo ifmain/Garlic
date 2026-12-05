@@ -416,9 +416,36 @@ impl Demo {
                     ui.push_id(group, |ui| framed(ui, p, true, 0.0, |ui| {
                         label(ui, title, 17.0, p.text, true);
                         if let Some(limit) = representative.get("device_limit") {
-                            let limit = limit.as_u64().map_or_else(|| "без лимита".into(), |n| n.to_string());
-                            let count = representative["active_devices"].as_u64().unwrap_or(0);
-                            label(ui, format!("Устройства {count} · {limit}"), 14.0, p.muted, false);
+                            if let Some(count) = representative["active_devices"].as_u64() {
+                                let title = limit.as_u64().map_or_else(
+                                    || format!("Привязано устройств: {count} · без лимита"),
+                                    |limit| format!("Привязано устройств: {count} из {limit}"),
+                                );
+                                match representative["devices"].as_array() {
+                                    Some(devices) if !devices.is_empty() => {
+                                        ui.collapsing(title, |ui| {
+                                            for device in devices {
+                                                let name = device["name"].as_str().unwrap_or("Устройство");
+                                                label(ui, name, 14.0, p.text, false);
+                                            }
+                                        });
+                                    }
+                                    Some(_) => { label(ui, title, 14.0, p.muted, false); }
+                                    None => {
+                                        label(ui, title, 14.0, p.muted, false);
+                                        label(ui, "Список устройств недоступен", 13.0, p.muted, false);
+                                    }
+                                }
+                            }
+                            if let Some(legacy) = representative["legacy_online"].as_array().filter(|rows| !rows.is_empty()) {
+                                ui.collapsing(format!("Старые клиенты онлайн: {}", legacy.len()), |ui| {
+                                    for device in legacy {
+                                        let alias = device["alias"].as_str().unwrap_or("Старый клиент");
+                                        let id = device["id"].as_str().and_then(|id| id.get(..8)).unwrap_or_default();
+                                        label(ui, format!("{alias} · {id}"), 14.0, p.text, false);
+                                    }
+                                });
+                            }
                         }
                         if let Some(id) = representative["subscription_id"].as_str().filter(|_| !services) {
                             let enabled = members.iter().any(|row| row["enabled"] == true);
