@@ -231,9 +231,10 @@ impl Connection {
 mod tests {
     use super::*;
 
-    fn finished_worker(code: &str, status: i32) -> Connection {
-        let program = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
-        let child = Command::new(program).args(["/d", "/c", "exit", &status.to_string()])
+    fn finished_worker(code: &str, success: bool) -> Connection {
+        let arg = if success { "--list" } else { "--garlic-fixture-failed" };
+        let child = Command::new(std::env::current_exe().unwrap()).arg(arg)
+            .stdout(Stdio::null()).stderr(Stdio::null())
             .creation_flags(0x08000000).spawn().unwrap();
         let (send, receive) = mpsc::channel();
         send.send(serde_json::json!({"state":"error","code":code}).to_string()).unwrap();
@@ -245,13 +246,14 @@ mod tests {
             updates: Some(receive),
             ..Default::default()
         };
-        connection.child.as_mut().unwrap().wait().unwrap();
+        let actual = connection.child.as_mut().unwrap().wait().unwrap();
+        assert_eq!(actual.success(), success);
         connection
     }
 
     #[test]
     fn expired_device_session_retries_and_can_be_cancelled() {
-        let mut connection = finished_worker("device_in_use", 1);
+        let mut connection = finished_worker("device_in_use", false);
         assert!(connection.poll().is_none());
         assert!(connection.retry_at.is_some());
         assert!(connection.running());
@@ -262,11 +264,11 @@ mod tests {
 
     #[test]
     fn revocation_and_clean_stop_do_not_restart() {
-        let mut denied = finished_worker("device_not_authorized", 1);
+        let mut denied = finished_worker("device_not_authorized", false);
         denied.poll();
         assert!(denied.authorization_required);
         assert!(!denied.running());
-        let mut stopped = finished_worker("", 0);
+        let mut stopped = finished_worker("", true);
         stopped.poll();
         assert!(!stopped.running());
     }
