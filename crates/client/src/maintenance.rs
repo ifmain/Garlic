@@ -4,6 +4,12 @@ pub fn host_available(host: &str, maintenance: &[String]) -> bool {
     fleet_node(host).is_none_or(|id| !maintenance.iter().any(|node| node == id))
 }
 
+pub fn is_fleet_control_origin(origin: &str) -> bool {
+    url::Url::parse(origin).ok()
+        .and_then(|url| url.host_str().and_then(fleet_node))
+        .is_some_and(|node| matches!(node, "t1" | "t2"))
+}
+
 pub fn origin_available(origin: &str, maintenance: &[String]) -> bool {
     url::Url::parse(origin).ok().is_some_and(|url| {
         url.host_str().is_some_and(|host| host_available(host, maintenance))
@@ -53,6 +59,14 @@ mod tests {
         assert_eq!(first(&offline, None), Some("https://s3.cs2u.ru:8443"));
         assert_eq!(first(&offline, Some("de")), None);
         assert_eq!(first(&[], None), Some("https://s1.cs2u.ru:8443"));
+    }
+    #[test]
+    fn fleet_control_aliases_are_excluded_from_data_routes() {
+        for host in ["t1.cs2u.ru", "T2.CS2U.RU.", "w3.cs2u.ru", "80.64.31.193", "194.87.111.169"] {
+            assert!(is_fleet_control_origin(&format!("https://{host}:8443")));
+        }
+        assert!(!is_fleet_control_origin("https://s1.cs2u.ru:8443"));
+        assert!(!is_fleet_control_origin("https://t1.cs2u.ru.example.org:8443"));
     }
     #[test]
     fn maintenance_matches_aliases_without_matching_other_domains() {

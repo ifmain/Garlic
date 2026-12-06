@@ -110,11 +110,9 @@ impl Connection {
                 "auto" => (),
                 "de" => { command.env("GARLIC_STORAGE_URLS", "https://s1.cs2u.ru:8443,https://s2.cs2u.ru:8443"); }
                 "nl" => { command.env("GARLIC_STORAGE_URLS", "https://212.34.147.227:8443,https://s3.cs2u.ru:8443"); }
-                "ru" => (),
                 _ => return Err(std::io::Error::other("Неизвестная страна маршрута.")),
             }
             command.args(["trusttunnel", if proxy_only { "native-proxy" } else { "native" }]);
-            if country == "ru" { command.arg("ru"); }
             self.protocol = "TrustTunnel".into();
         } else {
             return Err(std::io::Error::other("Неизвестный протокол подключения."));

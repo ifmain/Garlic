@@ -151,23 +151,19 @@ impl Demo {
                 self.notice = Some("Для Dev Connection добавьте подписанный резерв этого устройства.".into());
                 return false;
             }
-            let garlic = self.route_protocol == "garlic";
-            let russian_login = matches!(origin, "https://t1.cs2u.ru:8443" | "https://t2.cs2u.ru:8443" |
-                "https://w3.cs2u.ru:8443" | "https://194.87.111.169:8443" | "https://80.64.31.193:8443");
-            let (origin, mode) = match (self.manual, self.route.as_str(), garlic) {
-                _ if self.route_protocol == "dev" => (origin, "dev"),
-                (true, "ru", false) => ("https://s1.cs2u.ru:8443", "trust-ru"),
-                (true, "ru", true) => ("https://t1.cs2u.ru:8443", "garlic-ru"),
-                (true, "de", _) => ("https://s1.cs2u.ru:8443", self.route_protocol.as_str()),
-                (true, "nl", _) => ("https://212.34.147.227:8443", self.route_protocol.as_str()),
-                (false, _, true) if russian_login => (origin, "garlic-ru"),
-                (false, _, false) if russian_login => ("https://s1.cs2u.ru:8443", "trust"),
-                _ => (origin, self.route_protocol.as_str()),
+            let control_login = garlic_internal_network::maintenance::is_fleet_control_origin(origin);
+            let mode = self.route_protocol.as_str();
+            let origin = match (mode, self.manual, self.route.as_str()) {
+                ("dev", _, _) => origin,
+                (_, true, "de") => "https://s1.cs2u.ru:8443",
+                (_, true, "nl") => "https://212.34.147.227:8443",
+                _ if control_login => "https://s1.cs2u.ru:8443",
+                _ => origin,
             };
             let cached = self.config.as_ref().and_then(|dir| std::fs::read(dir.join("node-maintenance.json")).ok());
             let nodes = cached.as_deref().and_then(|data| serde_json::from_slice::<Vec<String>>(data).ok()).unwrap_or_default();
             let alternate;
-            let origin = if mode == "trust" && !garlic_internal_network::maintenance::origin_available(origin, &nodes) {
+            let origin = if mode != "dev" && !garlic_internal_network::maintenance::origin_available(origin, &nodes) {
                 alternate = super::android_registry::available_exit(self.config.as_deref(), key, &nodes,
                     self.manual.then_some(self.route.as_str()));
                 match alternate.as_deref() {

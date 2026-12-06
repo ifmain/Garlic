@@ -367,7 +367,7 @@ pub fn run(
             if std::env::args_os().any(|arg|arg=="--local-proxy"){demo.command("scope","proxy",&[]);}
             #[cfg(any(windows, target_os = "android"))]
             if let Some(country) = demo.config.as_ref().and_then(|d| std::fs::read_to_string(d.join("route-country")).ok()) {
-                if matches!(country.as_str(), "de" | "nl" | "ru") { demo.route = country; demo.manual = true; }
+                if matches!(country.as_str(), "de" | "nl") { demo.route = country; demo.manual = true; }
             }
             #[cfg(any(windows, target_os="android"))]
             if let Some(id) = demo.config.as_ref().and_then(|d| std::fs::read_to_string(d.join("route-protocol")).ok()) {

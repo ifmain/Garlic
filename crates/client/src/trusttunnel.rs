@@ -206,7 +206,7 @@ pub(super) fn run(args: &[&str]) -> Result<Value, StateError> {
         [scope @ ("native" | "native-proxy" | "desktop" | "desktop-proxy"), tail @ ..]
             if tail.is_empty() || tail == ["ru"] =>
         {
-            return managed::desktop(scope.ends_with("-proxy"), !tail.is_empty(), scope.starts_with("desktop"));
+            return managed::desktop(scope.ends_with("-proxy"), scope.starts_with("desktop"));
         }
         _ => {}
     }

@@ -8,12 +8,10 @@ const PERMISSIONS: &[(&str, &str)] = &[
 const POLICIES: &[(&str, &str)] = &[("vpn", "Через Garlic"), ("direct", "Напрямую")];
 
 #[cfg(any(windows, target_os = "android"))]
-fn route_hint<'a>(country: &str, protocol: &str, hint: &'a str, maintenance: &[String]) -> (std::borrow::Cow<'a, str>, bool) {
+fn route_hint<'a>(country: &str, hint: &'a str, maintenance: &[String]) -> (std::borrow::Cow<'a, str>, bool) {
     let nodes: &[&str] = match country {
         "de" => &["s1", "s2"],
         "nl" => &["s3"],
-        "ru" if protocol == "trust" => &["t1", "t2", "s1"],
-        "ru" => &["t1", "t2"],
         _ => return (hint.into(), true),
     };
     let offline = |node: &str| maintenance.iter().any(|id| id == node);
@@ -21,8 +19,7 @@ fn route_hint<'a>(country: &str, protocol: &str, hint: &'a str, maintenance: &[S
     if affected.is_empty() {
         return (hint.into(), true);
     }
-    let unavailable = affected.len() == nodes.len() || (country == "ru" &&
-        ((offline("t1") && offline("t2")) || (protocol == "trust" && offline("s1"))));
+    let unavailable = affected.len() == nodes.len();
     (format!("{hint} · На обслуживании: {}", affected.join(", ")).into(), !unavailable)
 }
 
@@ -32,13 +29,10 @@ mod route_hint_tests {
     #[test]
     fn maintenance_respects_alternative_entries_and_exits() {
         let offline = vec!["t1".into(), "s1".into()];
-        let (hint, available) = route_hint("de", "trust", "", &offline);
+        let (hint, available) = route_hint("de", "", &offline);
         assert!(available && hint.contains("S1"));
-        assert!(!route_hint("ru", "trust", "", &offline).1);
-        assert!(route_hint("ru", "garlic", "", &offline).1);
-        assert!(!route_hint("ru", "garlic", "", &["t1".into(),"t2".into()]).1);
-        assert!(!route_hint("nl", "trust", "", &["s3".into()]).1);
-        assert!(route_hint("nl", "trust", "", &[]).1);
+        assert!(!route_hint("nl", "", &["s3".into()]).1);
+        assert!(route_hint("nl", "", &[]).1);
     }
 }
 
@@ -395,12 +389,12 @@ impl Demo {
             self.poll_registry();
             if self.route_protocol != "dev" {
                 section(ui, p, "Страна");
-                for (id, name, hint) in [("auto","Автоматически","Сервер подписки"),("de","Германия","Вход напрямую"),("nl","Нидерланды","Вход напрямую"),("ru","Россия","Через T1/T2 с зарубежным выходом")] {
+                for (id, name, hint) in [("auto","Автоматически","Сервер подписки"),("de","Германия","Вход напрямую"),("nl","Нидерланды","Вход напрямую")] {
                     let maintenance = match &self.registry {
                         registry::RegistryView::Ready(sub) => sub.maintenance_nodes.as_deref().unwrap_or_default(),
                         _ => &[],
                     };
-                    let (hint, enabled) = route_hint(id, &self.route_protocol, hint, maintenance);
+                    let (hint, enabled) = route_hint(id, hint, maintenance);
                     let selected = if id == "auto" { !self.manual } else { self.manual && self.route == id };
                     if ui.add_enabled_ui(enabled, |ui| radio(ui, p, selected, name, &hint)).inner.clicked() {
                         self.select_route_country(id);

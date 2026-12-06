@@ -146,27 +146,21 @@ pub fn managed_garlic(
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
     use std::io::BufRead;
     let sessions = settings.sessions()?;
-    let (ingress, candidates): (bool, &[&str]) = match country {
-        "ru" => (true, &["https://t1.cs2u.ru:8443", "https://t2.cs2u.ru:8443", "https://194.87.111.169:8443", "https://w3.cs2u.ru:8443"]),
-        "de" => (false, &["https://s1.cs2u.ru:8443", "https://s2.cs2u.ru:8443"]),
-        "nl" => (false, &["https://212.34.147.227:8443", "https://s3.cs2u.ru:8443"]),
-        "auto" => (false, &[]),
+    let candidates: &[&str] = match country {
+        "de" => &["https://s1.cs2u.ru:8443", "https://s2.cs2u.ru:8443"],
+        "nl" => &["https://212.34.147.227:8443", "https://s3.cs2u.ru:8443"],
+        "auto" | "ru" => &[],
         _ => return Err("unsupported route country".into()),
     };
-    if country != "auto" {
-        cfg.mode = if ingress { "ru" } else { "direct" }.into();
-        cfg.storage_urls.clear();
-        cfg.control_urls.clear();
-        let urls = if ingress { &mut cfg.control_urls } else { &mut cfg.storage_urls };
-        urls.extend(candidates.iter().filter(|url| sessions.entries.contains_key(**url)).map(|url| url.to_string()));
+    if !candidates.is_empty() {
+        cfg.storage_urls = candidates.iter().map(|url| url.to_string()).collect();
     }
-    let urls = cfg.storage_urls.iter().filter(|_| cfg.mode != "ru").chain(cfg.control_urls.iter().filter(|_| cfg.mode != "direct"));
-    let session = urls.into_iter().find_map(|url| sessions.entries.get(url).filter(|s| s.expires_at > crate::settings::time()))
+    cfg.direct_vpn();
+    let session = cfg.storage_urls.iter().find_map(|url| sessions.entries.get(url).filter(|s| s.expires_at > crate::settings::time()))
         .ok_or("no current Garlic session on this route")?.clone();
     // An automatic profile may contain several unrelated subscriptions.
-    // Restrict both lists to origins that already hold this exact credential.
+    // Only use exits that already hold this exact credential.
     let same_account = |url: &String| sessions.entries.get(url).is_some_and(|s| s.token == session.token && s.expires_at > crate::settings::time());
-    cfg.control_urls.retain(same_account);
     cfg.storage_urls.retain(same_account);
     let applications = Applications::load(!system)?;
     let started = std::time::Instant::now();
@@ -197,7 +191,7 @@ pub fn managed_garlic(
         while !stop.load(Ordering::Acquire) && !worker.is_finished() && adapter.as_ref().is_none_or(Tunnel::active) {
             if !announced && ready.load(Ordering::Acquire) {
                 println!("{}", serde_json::json!({"state":"ready","host":match country {
-                    "ru"=>"T1/T2", "de"=>"Германия", "nl"=>"Нидерланды", _=>"Автоматически"
+                    "de"=>"Германия", "nl"=>"Нидерланды", _=>"Автоматически"
                 }, "proxy":proxy.to_string(),"protocol":"Garlic"}));
                 announced = true;
             }

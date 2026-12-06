@@ -3,13 +3,14 @@ use crate::{api::Api, device::Devices, settings::Settings};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::sleep;
 
-pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -> Result<Value, StateError> {
+pub(crate) fn desktop(proxy_only: bool, legacy_slots: bool) -> Result<Value, StateError> {
     let settings = Settings::locate()?;
     let mut cfg = settings.load_effective()?;
-    let reserve = (legacy_slots && !entry_relay)
+    cfg.direct_vpn();
+    let reserve = legacy_slots
         .then(|| Arc::new(DesktopReserve::load(&settings, proxy_only)))
         .filter(|reserve| reserve.enabled());
-    let (api, bypass) = Api::windows_routes(&mut cfg, reserve.is_some(), &settings, entry_relay)?;
+    let (api, bypass) = Api::for_windows_vpn(&mut cfg, reserve.is_some(), &settings)?;
     let sessions = settings.sessions()?;
     let devices = Arc::new(Devices::new(api.clone(), &settings)?);
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -74,7 +75,7 @@ pub(crate) fn desktop(proxy_only: bool, entry_relay: bool, legacy_slots: bool) -
             });
             crate::journal::phase("transport_warmup", started, &warmup);
             warmup?;
-            crate::journal::connection("route_selected", json!({"route":crate::journal::route(origin,if entry_relay {"through_ru"}else{"direct"}),"protocol":"TrustTunnel"}));
+            crate::journal::connection("route_selected", json!({"route":crate::journal::route(origin,"direct"),"protocol":"TrustTunnel"}));
             Ok(endpoint)
         };
         match try_origin() {

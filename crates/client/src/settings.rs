@@ -70,6 +70,13 @@ impl Default for Config {
     }
 }
 impl Config {
+    #[cfg(windows)]
+    pub(crate) fn direct_vpn(&mut self) {
+        self.mode = "direct".into();
+        self.control_urls.clear();
+        self.storage_urls.retain(|url| !crate::maintenance::is_fleet_control_origin(url));
+    }
+
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), StateError> {
         match name {
             "mode" => {

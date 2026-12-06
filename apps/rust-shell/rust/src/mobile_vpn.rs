@@ -67,8 +67,8 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
         let takeover = mode.starts_with("takeover-");
         let mode = mode.strip_prefix("takeover-").unwrap_or(&mode);
         let protocol = match mode {
-            "garlic" | "garlic-ru" => "Garlic",
-            "trust" | "trust-ru" => "TrustTunnel",
+            "garlic" => "Garlic",
+            "trust" => "TrustTunnel",
             "dev" => "Dev Connection",
             _ => "unknown",
         };
@@ -89,38 +89,33 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
                 if logged.is_err() { let _ = env.exception_clear(); }
             }
         };
-        let origin = if matches!(mode, "garlic" | "garlic-ru" | "trust")
+        if matches!(mode, "garlic" | "trust") && garlic_internal_network::maintenance::is_fleet_control_origin(&origin) {
+            return Err("Garlic fleet control endpoints cannot carry VPN traffic".into());
+        }
+        let origin = if matches!(mode, "garlic" | "trust")
             && !(mode=="trust" && files.join(garlic_internal_network::ANDROID_RESERVE_APPROVAL_FILE).is_file()) {
             record("Проверка доступности координатора");
             crate::control_route::reachable(&origin, &ca, |url| garlic_internal_network::maintenance::origin_available(url,&maintenance)).unwrap_or(origin)
         } else { origin };
         if STOP.load(Ordering::Acquire) { return Ok(()); }
         let signer = crate::ui::android_identity::lease_signer(env.get_java_vm()?);
-        if matches!(mode,"garlic"|"trust"|"garlic-ru") {
+        if matches!(mode,"garlic"|"trust") {
             let route=format!("{} · {}",if mode=="trust" {"TrustTunnel"} else {"Garlic"},origin);
             record(&route);
             let route=env.new_string(route)?;
             env.set_field(&service,"route","Ljava/lang/String;",JValue::Object(&route))?;
         }
-        if mode == "garlic" || mode == "garlic-ru" {
-            let ingress = mode == "garlic-ru";
+        if mode == "garlic" {
             let mut origins = vec![origin.as_str()];
-            if ingress {
-                for candidate in ["https://t1.cs2u.ru:8443", "https://t2.cs2u.ru:8443"] {
-                    if !origins.contains(&candidate) { origins.push(candidate); }
-                }
-            } else if origin == "https://s1.cs2u.ru:8443" {
-                origins.push("https://s2.cs2u.ru:8443");
-            }
+            origins.extend_from_slice(crate::control_route::alternatives(&origin));
             origins.retain(|url| garlic_internal_network::maintenance::origin_available(url, &maintenance));
             if origins.is_empty() { return Err("route under maintenance".into()); }
             record("Запуск транспорта Garlic");
-            return garlic_internal_network::run_mobile_garlic(fd, files, &origins, ingress, &key, &id, &ca, &STOP, &READY, &record, signer, takeover).inspect_err(|_| record("Транспорт Garlic не завершил подключение или потерял канал"));
+            return garlic_internal_network::run_mobile_garlic(fd, files, &origins, false, &key, &id, &ca, &STOP, &READY, &record, signer, takeover).inspect_err(|_| record("Транспорт Garlic не завершил подключение или потерял канал"));
         }
-        let ingress = mode == "trust-ru";
         let reserve_only = mode == "dev";
-        if !ingress && !reserve_only && mode != "trust" { return Err("unsupported transport".into()); }
-        let reserve = if !ingress && files.join(garlic_internal_network::ANDROID_RESERVE_APPROVAL_FILE).is_file() {
+        if !reserve_only && mode != "trust" { return Err("unsupported transport".into()); }
+        let reserve = if files.join(garlic_internal_network::ANDROID_RESERVE_APPROVAL_FILE).is_file() {
             let protect_vm = env.get_java_vm()?;
             let service = env.new_global_ref(&service)?;
             let protect: Arc<garlic_internal_network::ProtectSocket> = Arc::new(move |fd| {
@@ -145,7 +140,7 @@ pub extern "system" fn Java_org_garlic_mobile_GarlicVpn_runTunnel(
         } else { None };
         let allow_retry = mode == "trust" && reserve.is_none();
         let initial = garlic_internal_network::run_mobile_route(
-            fd, &origin, &key, &ca, &id, &STOP, &READY, reserve, ingress, reserve_only, &maintenance, &record,
+            fd, &origin, &key, &ca, &id, &STOP, &READY, reserve, false, reserve_only, &maintenance, &record,
             Some(signer.clone()), takeover,
         );
         let unreachable = initial.as_ref().err().is_some_and(|error| {
