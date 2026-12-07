@@ -16,7 +16,7 @@ const PASSPORT_UNREACHABLE: &str =
 
 /// Mask cloud-channel failures: the function's own Russian messages pass
 /// through, transport internals do not.
-fn cloud_message(error: &garlic_state::StateError) -> &'static str {
+fn cloud_message(error: &garlic_internal_network::StateError) -> &'static str {
     let text = error.to_string();
     if text.contains("Устройство отозвано") {
         return "Устройство отозвано из подписки.";

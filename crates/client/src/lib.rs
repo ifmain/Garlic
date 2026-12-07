@@ -28,7 +28,7 @@ mod subscription_pairing;
 mod subscription_cloud;
 
 use api::Api;
-use garlic_state::StateError;
+pub use garlic_state::StateError;
 use serde_json::{json, Value};
 use settings::Settings;
 use std::{
