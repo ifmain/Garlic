@@ -65,7 +65,7 @@ struct LegacyStore {
     entries: BTreeMap<String, LegacySession>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct LegacySession {
     token: String,
     expires_at: u64,
@@ -116,47 +116,84 @@ fn maintenance_nodes(directory: Option<&Path>) -> Result<Vec<String>, &'static s
     }
 }
 
-fn sole_legacy(
-    entries: BTreeMap<String, LegacySession>,
-    now: u64,
-    nodes: &[String],
-) -> Option<(String, LegacySession)> {
-    // Don't infer which account was active merely because another one expired.
-    let first = entries.values().next()?;
-    if entries.values().any(|entry| entry.token != first.token) {
-        return None;
-    }
-    entries.into_iter().filter(|(url, session)| valid_legacy(url, session, now))
-        .min_by_key(|(url,_)| (!garlic_internal_network::maintenance::origin_available(url, nodes), match url.as_str() {
-            "https://s1.cs2u.ru:8443" => 0,
-            "https://s2.cs2u.ru:8443" => 1,
-            "https://212.34.147.227:8443" | "https://s3.cs2u.ru:8443" => 2,
-            _ => 3,
-        }))
-}
-
 #[derive(Deserialize)]
 struct SelectedSession {
     origin: String,
+}
+
+/// Resolve a saved origin to a coordinator that can serve the token: gs_/gp_
+/// keys only work on fleet coordinators, so a session saved on a retired or
+/// non-fleet origin resumes against the default coordinator instead.
+fn redirect_legacy_origin(origin: &str, token: &str) -> String {
+    garlic_internal_network::maintenance::legacy_key_fleet_origin(token, origin)
+        .unwrap_or(origin)
+        .to_owned()
+}
+
+/// Look an entry up by origin, tolerating trailing-slash and case drift between
+/// the writers of the session store and the active-session cache.
+fn find_entry<'a>(
+    entries: &'a BTreeMap<String, LegacySession>,
+    origin: &str,
+) -> Option<(&'a String, &'a LegacySession)> {
+    let trimmed = origin.trim_end_matches('/');
+    entries
+        .iter()
+        .find(|(key, _)| key.trim_end_matches('/').eq_ignore_ascii_case(trimmed))
+}
+
+/// Most recently valid session on an available origin. A migrated store may
+/// hold several accounts (an old gs_ on a retired node plus a new gu_ in the
+/// cloud); expiry picks the last login instead of showing the login form.
+fn pick_resumable<'a>(
+    entries: &'a BTreeMap<String, LegacySession>,
+    now: u64,
+    nodes: &[String],
+) -> Option<(&'a String, &'a LegacySession)> {
+    entries
+        .iter()
+        .filter(|(url, session)| {
+            valid_legacy(url, session, now)
+                && garlic_internal_network::maintenance::origin_available(url, nodes)
+        })
+        .max_by_key(|(_, session)| session.expires_at)
 }
 
 fn last_session(directory: Option<&Path>, nodes: &[String]) -> Option<(String, LegacySession)> {
     let directory = directory?;
     let mut store = read_legacy_store(Some(directory))?;
     let now = unix_time();
+
+    // Preferred: the origin recorded by the last successful login. A missing,
+    // expired, or unreachable entry falls through to the store below instead
+    // of forcing a fresh login.
     if let Ok(file) = std::fs::File::open(directory.join("garlic/client.active-session.json")) {
         let selection = serde_json::from_reader::<_, SelectedSession>(file.take(4096)).ok()?;
-        let session = store.entries.get(&selection.origin)?;
-        if !valid_legacy(&selection.origin, session, now) {
-            return None;
+        if let Some((key, session)) = find_entry(&store.entries, &selection.origin) {
+            let key = (*key).clone();
+            let session = (*session).clone();
+            if valid_legacy(&key, &session, now) {
+                let origin = redirect_legacy_origin(&key, &session.token);
+                if garlic_internal_network::maintenance::origin_available(&origin, nodes) {
+                    store.entries.remove(&key);
+                    return Some((origin, session));
+                }
+                // Selected origin is under maintenance: keep this account's
+                // remaining entries as candidates and continue below.
+                let token = session.token.clone();
+                store.entries.retain(|_, entry| entry.token == token);
+            }
         }
-        if garlic_internal_network::maintenance::origin_available(&selection.origin, nodes) {
-            return store.entries.remove(&selection.origin).map(|session| (selection.origin, session));
-        }
-        let token = session.token.clone();
-        store.entries.retain(|_, entry| entry.token == token);
     }
-    sole_legacy(store.entries, now, nodes)
+
+    let (url, session) = pick_resumable(&store.entries, now, nodes)?;
+    let session = (*session).clone();
+    let origin = redirect_legacy_origin(url, &session.token);
+    if !garlic_internal_network::maintenance::origin_available(&origin, nodes) {
+        return None;
+    }
+    store.entries.retain(|_, entry| entry.token == session.token);
+    Some((origin, session))
 }
 
 fn legacy_access(origin: &str, session: LegacySession, directory: Option<&Path>)
@@ -680,19 +717,47 @@ mod tests {
         (origin.into(), LegacySession { token: "synthetic-token".into(), expires_at })
     }
 
+    fn entry(origin: &str, token: &str, expires_at: u64) -> (String, LegacySession) {
+        (origin.into(), LegacySession { token: token.into(), expires_at })
+    }
+
     #[test]
-    fn auto_resume_requires_exactly_one_valid_legacy_entry() {
-        let expected = "https://fixture.invalid/";
-        assert_eq!(
-            sole_legacy([saved(expected, 11)].into(), 10, &[]).map(|(origin, _)| origin),
-            Some(expected.into())
-        );
-        assert!(sole_legacy(BTreeMap::new(), 10, &[]).is_none());
-        assert!(sole_legacy([saved(expected, 10)].into(), 10, &[]).is_none());
-        assert!(sole_legacy([saved("http://fixture.invalid/", 11)].into(), 10, &[]).is_none());
-        assert!(sole_legacy([saved(expected, 11), saved("https://another.invalid/", 9)].into(), 10, &[]).is_some());
-        let (url,mut other)=saved("https://other.invalid/",12);
-        other.token="different".into();
-        assert!(sole_legacy([saved(expected,11),(url,other)].into(),10,&[]).is_none());
+    fn auto_resume_prefers_the_most_recent_valid_session() {
+        let now = 10;
+        // A migrated store may hold several accounts with different tokens:
+        // the last login (latest expiry) resumes instead of the login form.
+        let mut entries = BTreeMap::new();
+        entries.insert("https://s1.cs2u.ru:8443".into(), LegacySession { token: "gs_old".into(), expires_at: 11 });
+        entries.insert("https://hello.cs2u.ru".into(), LegacySession { token: "gu_new".into(), expires_at: 50 });
+        let (url, session) = pick_resumable(&entries, now, &[]).unwrap();
+        assert_eq!(url, "https://hello.cs2u.ru");
+        assert_eq!(session.token, "gu_new");
+        // Expired and untrusted origins are skipped.
+        let mut entries = BTreeMap::new();
+        entries.insert("https://fixture.invalid/".into(), LegacySession { token: "a".into(), expires_at: 100 });
+        entries.insert("https://stale.invalid/".into(), LegacySession { token: "b".into(), expires_at: 9 });
+        entries.insert("http://plain.invalid/".into(), LegacySession { token: "c".into(), expires_at: 90 });
+        let (url, session) = pick_resumable(&entries, now, &[]).unwrap();
+        assert_eq!(url, "https://fixture.invalid/");
+        assert_eq!(session.token, "a");
+        assert!(pick_resumable(&BTreeMap::new(), now, &[]).is_none());
+    }
+
+    #[test]
+    fn auto_resume_redirects_legacy_keys_off_retired_origins() {
+        assert_eq!(redirect_legacy_origin("https://t2.cs2u.ru:8443", "gs_key"), "https://s1.cs2u.ru:8443");
+        assert_eq!(redirect_legacy_origin("https://hello.cs2u.ru", "gu_key"), "https://hello.cs2u.ru");
+        assert_eq!(redirect_legacy_origin("https://s2.cs2u.ru:8443", "gs_key"), "https://s2.cs2u.ru:8443");
+    }
+
+    #[test]
+    fn find_entry_tolerates_origin_format_drift() {
+        let mut entries = BTreeMap::new();
+        entries.insert("https://fixture.invalid".into(), LegacySession { token: "t".into(), expires_at: 11 });
+        let (key, session) = find_entry(&entries, "https://fixture.invalid/").unwrap();
+        assert_eq!(key, "https://fixture.invalid");
+        assert_eq!(session.token, "t");
+        assert!(find_entry(&entries, "https://FIXTURE.invalid").is_some());
+        assert!(find_entry(&entries, "https://missing.invalid/").is_none());
     }
 }

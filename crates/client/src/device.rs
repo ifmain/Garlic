@@ -33,9 +33,11 @@ pub struct Devices {
     origins: PathBuf,
     state: Mutex<State>,
     signer: Option<InstallationSigner>,
+    rotate: Option<InstallationRotator>,
 }
 
 pub type InstallationSigner = std::sync::Arc<dyn Fn() -> Result<String, StateError> + Send + Sync>;
+pub(crate) type InstallationRotator = std::sync::Arc<dyn Fn() -> Result<(), StateError> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceAccessError {
@@ -93,6 +95,13 @@ impl Devices {
             let settings = settings.clone();
             Some(std::sync::Arc::new(move || crate::subscription_pairing::lease_proof(&settings)))
         });
+        #[cfg(windows)]
+        let rotate: Option<InstallationRotator> = {
+            let settings = settings.clone();
+            Some(std::sync::Arc::new(move || crate::subscription_pairing::rotate_installation_key(&settings)))
+        };
+        #[cfg(not(windows))]
+        let rotate: Option<InstallationRotator> = None;
         let path = settings.side("device.json");
         let saved = files::edit_or_create(
             &path,
@@ -139,6 +148,7 @@ impl Devices {
             path,
             origins,
             signer,
+            rotate,
             state: Mutex::new(State {
                 claims: BTreeMap::new(),
                 inherited: saved,
@@ -229,8 +239,12 @@ impl Devices {
         let device_id = s.inherited.device_id;
         drop(s);
         let mut renewed = None;
+        let mut rotated = false;
         if !takeover {
             for mut lease in candidates {
+                if rotated {
+                    break;
+                }
                 if lease.expires_at <= time() || lease.token.is_empty() {
                     continue;
                 }
@@ -241,7 +255,14 @@ impl Devices {
                     }
                     Err(error) if error.downcast_ref() == Some(&DeviceAccessError::NotAuthorized) => {
                         self.forget_rejected(url, &lease.token);
-                        return Err(error);
+                        if rotated {
+                            return Err(error);
+                        }
+                        rotated = true;
+                        if let Some(rotate) = &self.rotate {
+                            rotate()?;
+                        }
+                        continue;
                     }
                     Err(_) => {}
                 }
@@ -255,14 +276,40 @@ impl Devices {
                 let signer = self.signer.as_ref().ok_or("the device signing key is unavailable")?;
                 request["installation_proof"] = json!(signer()?);
             }
-            let value = self.api.call(
+            let value = match self.api.call(
                 url,
                 Method::POST,
                 "/v1/auth/device/claim",
                 Some(&session.token),
                 None,
                 Some(&request),
-            )?;
+            ) {
+                Ok(value) => value,
+                Err(error)
+                    if !rotated
+                        && error.downcast_ref::<DeviceAccessError>()
+                            == Some(&DeviceAccessError::NotAuthorized) =>
+                {
+                    rotated = true;
+                    if let Some(rotate) = &self.rotate {
+                        rotate()?;
+                    }
+                    let mut retry = json!({"device_id": device_id, "takeover": takeover});
+                    if bound {
+                        let signer = self.signer.as_ref().ok_or("the device signing key is unavailable")?;
+                        retry["installation_proof"] = json!(signer()?);
+                    }
+                    self.api.call(
+                        url,
+                        Method::POST,
+                        "/v1/auth/device/claim",
+                        Some(&session.token),
+                        None,
+                        Some(&retry),
+                    )?
+                }
+                Err(error) => return Err(error),
+            };
             if bound && !value["token"].as_str().is_some_and(|token| token.starts_with("gd_")) {
                 return Err("the server did not issue an installation-bound lease".into());
             }
@@ -314,6 +361,11 @@ impl Devices {
             // A slow authority must not stall unrelated connections using cached leases.
             if let Err(error) = self.renew(&url, &session, &mut lease) {
                 if let Some(reason) = error.downcast_ref::<DeviceAccessError>() {
+                    if *reason == DeviceAccessError::NotAuthorized && self.rotate.is_some() {
+                        if let Some(rotate) = &self.rotate {
+                            let _ = rotate();
+                        }
+                    }
                     authorization = Some(*reason);
                     self.forget_rejected(&url, &lease.token);
                 } else if error.to_string() == "HTTP 409: device_in_use" {

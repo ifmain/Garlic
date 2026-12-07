@@ -18,6 +18,14 @@ pub(crate) fn lease_proof(settings: &Settings) -> Result<String, StateError> {
                proof["name"].as_str().ok_or("missing device name")?))
 }
 
+pub(crate) fn rotate_installation_key(settings: &Settings) -> Result<(), StateError> {
+    let rng = SystemRandom::new();
+    let key = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| "key generation failed")?;
+    let protected = windows::encode(&URL_SAFE_NO_PAD.encode(key.as_ref()))?;
+    garlic_state::save(&settings.side("installation-key.json"), &protected)?;
+    Ok(())
+}
+
 fn signed_device(settings: &Settings, prefix: &str, domain: &[u8]) -> Result<Value, StateError> {
     let rng = SystemRandom::new();
     let protected = garlic_state::edit_or_create(

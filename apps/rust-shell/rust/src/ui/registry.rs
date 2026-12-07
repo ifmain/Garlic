@@ -751,7 +751,7 @@ impl Demo {
                 label(ui, *message, 14.0, p.muted, false);
                 #[cfg(windows)]
                 {
-                    if self.pairing_form.origin.is_empty(){self.pairing_form.origin="https://s1.cs2u.ru:8443".into();}
+                    if self.pairing_form.origin.is_empty(){self.pairing_form.origin="https://hello.cs2u.ru".into();}
                     input(ui,p,TextEdit::singleline(&mut self.pairing_form.origin).hint_text("Адрес сервера"));
                     input(ui,p,TextEdit::singleline(&mut self.pairing_form.key).password(true).hint_text("Ключ подписки"));
                     if !self.pairing_form.key.is_empty() && button(ui,p,"Войти по ключу",ButtonKind::Primary).clicked(){
