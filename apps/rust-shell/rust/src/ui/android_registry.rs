@@ -268,15 +268,54 @@ impl Access {
                 file.persist(dir.join("node-maintenance.json")).map_err(|_| "Не удалось сохранить статус узлов.")?;
             }
         }
-        sub.current_device_id = Some(id.clone());
-        if !sub.devices.iter().any(|d| d.id == id) && sub.enrollment_error.is_none() {
-            sub.enrollment_error = Some("Этот телефон отсутствует в полученном списке. Обновите подписку при доступном координаторе.".into());
+        if sub.source.as_deref() != Some("cloud") {
+            sub.current_device_id = Some(id.clone());
+            if !sub.devices.iter().any(|d| d.id == id) && sub.enrollment_error.is_none() {
+                sub.enrollment_error = Some("Этот телефон отсутствует в полученном списке. Обновите подписку при доступном координаторе.".into());
+            }
         }
         Ok(sub)
     }
 
     fn read_registry(&self, operation: Operation, app: &winit::platform::android::activity::AndroidApp, id: &str)
         -> Result<Subscription, &'static str> {
+        // Yandex cloud channel: gu_ key + TXT passport. Any failure falls
+        // through to the legacy coordinator below (dual channel during migration).
+        if let (Some(key), Some(directory)) = (
+            self.key.as_deref().filter(|key| key.starts_with("gu_")),
+            self.ca.as_deref().and_then(Path::parent),
+        ) {
+            let origin = self.origin.as_str();
+            let outcome = match &operation {
+                Operation::Read => Some(garlic_internal_network::cloud::mobile_subscription(
+                    directory, origin, key,
+                )),
+                Operation::Infra { origin: session_origin, .. }
+                    if session_origin.trim_end_matches('/') == origin.trim_end_matches('/') =>
+                {
+                    let action = match &operation {
+                        Operation::Infra { action, .. } => action,
+                        _ => unreachable!(),
+                    };
+                    Some(garlic_internal_network::cloud::mobile_management(
+                        directory, origin, key, action,
+                    ))
+                }
+                Operation::Revoke(device_id) => Some(
+                    garlic_internal_network::cloud::mobile_device_revoke(
+                        directory, origin, key, device_id,
+                    )
+                    .and_then(|_| garlic_internal_network::cloud::mobile_subscription(
+                        directory, origin, key,
+                    )),
+                ),
+                _ => None,
+            };
+            if let Some(Ok(view)) = outcome {
+                return serde_json::from_value(view)
+                    .map_err(|_| "Сервер вернул неизвестный формат подписки.");
+            }
+        }
         let mut builder = Client::builder()
             .https_only(true)
             .redirect(Policy::none())

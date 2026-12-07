@@ -9,3 +9,6 @@ __pycache__/
 *.pem
 *.pfx
 local.properties
+/output/
+/.toolchains/
+apps/rust-shell/rust/registry/target/

@@ -2,6 +2,7 @@ mod pairing;
 #[cfg(any(target_os = "android", feature = "jni-test"))]
 mod android;
 mod api;
+pub mod cloud;
 mod device;
 pub use device::DeviceAccessError;
 #[cfg(target_os = "android")]
@@ -244,6 +245,72 @@ fn run_inner(args: &[&str]) -> Result<Value, StateError> {
                 _ => return Err("invalid user management arguments".into()),
             }
             api.admin(&settings, &cfg, "manage", Some(&body))
+        }
+        ["cloud", "passport", endpoint] => {
+            let passport = crate::cloud::passport_lookup(&settings, endpoint);
+            Ok(json!({"passport": passport}))
+        }
+        ["cloud", "login", endpoint, "--key-stdin"] => {
+            let key = input()?;
+            let cloud = crate::cloud::Cloud::open(&settings, endpoint)
+                .ok_or("cloud: TXT-паспорт не найден для адреса")?;
+            let profile = crate::cloud::user_login(&cloud, &settings, &key)?;
+            Ok(json!({
+                "user_id": profile.user["user_id"],
+                "device_id": profile.device_id,
+                "expires_at": profile.expires_at,
+                "subscription": profile.subscription,
+                "record": profile.record,
+                "container_object": profile.container_object,
+            }))
+        }
+        ["cloud", "devices", endpoint, "--key-stdin"] => {
+            let key = input()?;
+            let cloud = crate::cloud::Cloud::open(&settings, endpoint)
+                .ok_or("cloud: TXT-паспорт не найден для адреса")?;
+            let profile = crate::cloud::user_login(&cloud, &settings, &key)?;
+            crate::cloud::device_list(&cloud, &profile.session_id)
+        }
+        ["cloud", "enroll", endpoint, "--key-stdin"] => {
+            let key = input()?;
+            let cloud = crate::cloud::Cloud::open(&settings, endpoint)
+                .ok_or("cloud: TXT-паспорт не найден для адреса")?;
+            let profile = crate::cloud::user_login(&cloud, &settings, &key)?;
+            let user_id = profile.user["user_id"].as_str().unwrap_or_default();
+            crate::cloud::device_enroll(&cloud, &settings, &profile.session_id, user_id)
+        }
+        ["cloud", "add-device", endpoint, device_id, "--key-stdin"] => {
+            let key = input()?;
+            let cloud = crate::cloud::Cloud::open(&settings, endpoint)
+                .ok_or("cloud: TXT-паспорт не найден для адреса")?;
+            let profile = crate::cloud::user_login(&cloud, &settings, &key)?;
+            let user_id = profile.user["user_id"].as_str().unwrap_or_default();
+            crate::cloud::device_add(&cloud, &settings, user_id, device_id)
+        }
+        ["cloud", "revoke-device", endpoint, device_id, "--key-stdin"] => {
+            let key = input()?;
+            let cloud = crate::cloud::Cloud::open(&settings, endpoint)
+                .ok_or("cloud: TXT-паспорт не найден для адреса")?;
+            let profile = crate::cloud::user_login(&cloud, &settings, &key)?;
+            let user_id = profile.user["user_id"].as_str().unwrap_or_default();
+            crate::cloud::device_revoke(&cloud, &settings, user_id, device_id,
+                profile.user["public_key"].as_str())
+        }
+        ["cloud", "admin", endpoint, "--key-stdin"] => {
+            let admin_key = input()?;
+            let mut admin = crate::cloud::AdminSession::open(&settings, endpoint, &admin_key)?;
+            Ok(json!({"accounts": admin.accounts()?}))
+        }
+        ["cloud", "admin-read", endpoint, user_id, "--key-stdin"] => {
+            let admin_key = input()?;
+            let mut admin = crate::cloud::AdminSession::open(&settings, endpoint, &admin_key)?;
+            admin.read_user(user_id)
+        }
+        ["cloud", "call", endpoint, path, "--body-stdin"] => {
+            let cloud = crate::cloud::Cloud::open(&settings, endpoint)
+                .ok_or("cloud: TXT-паспорт не найден для адреса")?;
+            let body: Value = serde_json::from_str(&input()?)?;
+            cloud.call(path, &body)
         }
         _ => Err(
             "usage: garlic-internal-network version | config | connect | set-key | login | logout | me | users | account | subscription | admin | proxy | proxy-status | vpn | stop | signout | takeover | core-update | echo | uppercase | reverse | http | status"

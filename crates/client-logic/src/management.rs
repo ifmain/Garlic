@@ -36,12 +36,14 @@ pub enum InfraOperation {
     SubscriptionKey { id: String },
     SubscriptionEnabled { id: String, enabled: bool },
     SubscriptionExpiry { id: String, expires: String },
+    /// Cloud admin key entry (UI form -> /admin/login).
+    AdminKey { key: String },
 }
 
 impl InfraOperation {
     pub fn mutation(&self) -> Option<(&'static str, Value)> {
         match self {
-            Self::Inspect | Self::Accounts => None,
+            Self::Inspect | Self::Accounts | Self::AdminKey { .. } => None,
             Self::Maintenance { node, enabled } =>
                 Some(("/v1/infra/maintenance", json!({"node":node,"enabled":enabled}))),
             Self::Stunnel { profile, enabled } =>

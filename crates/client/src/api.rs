@@ -384,6 +384,9 @@ impl Api {
     }
     pub fn connect(&self, settings: &Settings, url: &str, key: &str) -> Result<Value, StateError> {
         let endpoint = origin(url)?;
+        if let Some(cloud) = crate::cloud::Cloud::open(settings, &endpoint) {
+            return self.connect_cloud(settings, &cloud, &endpoint, key);
+        }
         let account = self.call(&endpoint, Method::GET, "/v1/auth/me", Some(key), None, None)?;
         let principal: Principal = serde_json::from_value(account["principal"].clone())?;
         if !matches!(principal, Principal::User { .. }) {
@@ -439,11 +442,336 @@ impl Api {
             json!({"ok":true,"origin":endpoint,"account":account,"control_urls":controls,"direct_urls":exits,"network_id":directory["network_id"]}),
         )
     }
+
+    // -------------------------------------------------------------------------
+    // Cloud channel (DNS TXT passport -> Yandex Cloud Function).
+    // No passport => legacy paths stay untouched.
+    // -------------------------------------------------------------------------
+
+    fn connect_cloud(
+        &self,
+        settings: &Settings,
+        cloud: &crate::cloud::Cloud,
+        endpoint: &str,
+        key: &str,
+    ) -> Result<Value, StateError> {
+        let profile = crate::cloud::user_login(cloud, settings, key)?;
+        let (grant, _) = SavedSession::from_key(key)?;
+        // Best-effort legacy network directory: cloud login only replaces auth.
+        let mut controls = vec![endpoint.to_owned()];
+        let mut exits = vec![];
+        for node in ["https://t1.cs2u.ru:8443", "https://t2.cs2u.ru:8443"] {
+            let Ok(directory) =
+                self.call(node, Method::GET, "/v1/network", Some(key), None, None)
+            else {
+                continue;
+            };
+            if directory["version"] != 1 {
+                continue;
+            }
+            for row in directory["nodes"].as_array().cloned().unwrap_or_default() {
+                let Some(address) = row["url"].as_str().and_then(|value| origin(value).ok()) else {
+                    continue;
+                };
+                match row["role"].as_str() {
+                    Some("ru") => {
+                        if !controls.contains(&address) {
+                            controls.push(address);
+                        }
+                    }
+                    Some("exit") => {
+                        if !exits.contains(&address) {
+                            exits.push(address);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut entries = vec![(endpoint.to_owned(), grant.clone())];
+        for url in controls.iter().chain(&exits) {
+            entries.push((url.clone(), grant.clone()));
+        }
+        settings.remember(entries)?;
+        let account = json!({
+            "user_id": profile.user["user_id"].clone(),
+            "role": profile.user["role"].clone(),
+            "username": profile
+                .record
+                .as_ref()
+                .and_then(|record| record["username"].as_str())
+                .unwrap_or("key-user"),
+            "cloud": true,
+            "session_expires_at": profile.expires_at,
+        });
+        settings.cache("account-cache.json", &account)?;
+        settings.cache(
+            "cloud-account.json",
+            &json!({
+                "endpoint": endpoint,
+                "user_id": profile.user["user_id"].clone(),
+                "session_id": profile.session_id,
+                "expires_at": profile.expires_at,
+                "device_id": profile.device_id,
+            }),
+        )?;
+        let cfg = settings.edit(|cfg| {
+            cfg.storage_urls = exits.clone();
+            cfg.control_urls = controls.clone();
+            Ok(())
+        })?;
+        garlic_state::save(&settings.side("preferences.json"), &cfg)?;
+        Ok(json!({
+            "ok": true,
+            "origin": endpoint,
+            "account": account,
+            "control_urls": controls,
+            "direct_urls": exits,
+            "cloud": true,
+        }))
+    }
+
+    /// Subscription view of the saved session for `endpoint` (cloud), best-effort.
+    #[cfg(windows)]
+    fn saved_profile_view(&self, settings: &Settings, endpoint: &str) -> Option<Value> {
+        let cloud = crate::cloud::Cloud::open(settings, endpoint)?;
+        let store = settings.sessions().ok()?;
+        let session = store.entries.get(endpoint)?;
+        let profile = crate::cloud::user_login(&cloud, settings, &session.token).ok()?;
+        let mut view = crate::cloud::subscription_view(&profile, endpoint);
+        view["management_origin"] = json!(endpoint);
+        Some(view)
+    }
+
+    fn cloud_admin(
+        &self,
+        settings: &Settings,
+        cloud: &crate::cloud::Cloud,
+        endpoint: &str,
+        op: &str,
+        body: Option<&Value>,
+        session: &SavedSession,
+    ) -> Result<Value, StateError> {
+        let cache = settings.side("cloud-account.json");
+        let cached: Value = garlic_state::read(&cache).unwrap_or(Value::Null);
+        let mut session_id = if cached["endpoint"].as_str() == Some(endpoint) {
+            cached["session_id"].as_str().map(str::to_owned)
+        } else {
+            None
+        };
+        let mut view = session_id
+            .as_deref()
+            .and_then(|id| cloud.call("/auth/me", &json!({"session_id": id})).ok());
+        if view.is_none() {
+            let opened = crate::cloud::user_login(cloud, settings, &session.token)?;
+            view = Some(json!({
+                "session_id": opened.session_id,
+                "expires_at": opened.expires_at,
+                "user": opened.user,
+                "devices": opened.devices,
+                "subscription": opened.subscription.unwrap_or(Value::Null),
+                "payload": Value::Null,
+                "container": Value::Null,
+            }));
+            session_id = Some(opened.session_id.clone());
+            let _ = garlic_state::save(
+                &cache,
+                &json!({
+                    "endpoint": endpoint,
+                    "user_id": opened.user["user_id"].clone(),
+                    "session_id": opened.session_id,
+                    "expires_at": opened.expires_at,
+                    "device_id": opened.device_id,
+                }),
+            );
+        }
+        let view = view.ok_or("cloud: профиль недоступен")?;
+        let _session_id = session_id.ok_or("cloud: сессия отсутствует")?;
+        let user_id = view["user"]["user_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        match op {
+            "account" => {
+                let account = json!({
+                    "user_id": view["user"]["user_id"].clone(),
+                    "role": view["user"]["role"].clone(),
+                    "username": view["user"]["user_id"].clone(),
+                    "cloud": true,
+                    "session_expires_at": view["expires_at"].clone(),
+                });
+                settings.cache("account-cache.json", &account)?;
+                Ok(json!({"account": account, "origin": endpoint}))
+            }
+            "subscription" | "subscription-view" | "subscription-installation" => {
+                let full = crate::cloud::user_login(cloud, settings, &session.token)?;
+                let mut out = crate::cloud::subscription_view(&full, endpoint);
+                out["management_origin"] = json!(endpoint);
+                Ok(out)
+            }
+            "device-revoke" => {
+                let device_id = body
+                    .and_then(|value| value.get("device_id"))
+                    .and_then(Value::as_str)
+                    .ok_or("device_id отсутствует")?;
+                let public_key = view["user"]["public_key"].as_str();
+                crate::cloud::device_revoke(cloud, settings, &user_id, device_id, public_key)
+            }
+            "list" => {
+                let mut admin =
+                    crate::cloud::AdminSession::open(settings, endpoint, &session.token)?;
+                let users = admin.accounts()?;
+                Ok(json!({"users": users}))
+            }
+            "manage" => {
+                let Some(body) = body else {
+                    return Err("cloud: тело запроса отсутствует".into());
+                };
+                let mut admin =
+                    crate::cloud::AdminSession::open(settings, endpoint, &session.token)?;
+                cloud_manage(&mut admin, body)
+            }
+            _ => Err(format!("cloud: операция {op} недоступна").into()),
+        }
+    }
+
+    #[cfg(windows)]
+    fn cloud_server_management(
+        &self,
+        settings: &Settings,
+        _endpoint: &str,
+        signed_in: &str,
+        action: crate::maintenance::InfraOperation,
+    ) -> Result<Value, StateError> {
+        let mut view = self.saved_profile_view(settings, signed_in).unwrap_or_else(|| json!({
+            "display_name": "Администратор",
+            "devices": [],
+            "manage_servers": true,
+            "management_origin": signed_in,
+            "source": "cloud",
+        }));
+        view["manage_servers"] = json!(true);
+        view["management_origin"] = json!(signed_in);
+        let Some(admin_key) = crate::cloud::load_admin_key(settings) else {
+            view["inventory"] = json!({"admin_key": false});
+            return Ok(view);
+        };
+        let mut admin = crate::cloud::AdminSession::open(settings, signed_in, &admin_key)?;
+        let inventory = match &action {
+            crate::maintenance::InfraOperation::AdminKey { key } => {
+                admin.cloud().call("/admin/login", &json!({"key": key}))?;
+                crate::cloud::save_admin_key(settings, key)?;
+                admin = crate::cloud::AdminSession::open(settings, signed_in, key)?;
+                json!({"account_change": {"action": "admin_key", "users": admin.accounts()?}})
+            }
+            crate::maintenance::InfraOperation::Inspect => json!({"services": []}),
+            crate::maintenance::InfraOperation::Accounts => json!({"accounts": admin.accounts()?}),
+            crate::maintenance::InfraOperation::AccountCreate { username } => {
+                let (user_id, gu_key) = admin.create_user(username, "client")?;
+                let row = admin
+                    .read_user(&user_id)
+                    .ok()
+                    .map(|read| crate::cloud::account_row(&read["user"], Some(&read["record"])))
+                    .unwrap_or_else(|| json!({"user_id": user_id, "username": username}));
+                json!({"account_change": {
+                    "action": "create",
+                    "username": username,
+                    "user": row,
+                    "token": gu_key,
+                }})
+            }
+            crate::maintenance::InfraOperation::AccountRemove { username } => {
+                let user_id = find_user_by_username(&mut admin, username)?
+                    .ok_or("пользователь не найден")?;
+                admin.delete_user(&user_id)?;
+                json!({"account_change": {"action": "remove", "username": username}})
+            }
+            crate::maintenance::InfraOperation::AccountIssueKey { username } => {
+                let user_id = find_user_by_username(&mut admin, username)?
+                    .ok_or("пользователь не найден")?;
+                let key = crate::cloud::new_gu_key(&user_id);
+                admin.issue_key(&user_id, &key, "issued")?;
+                json!({"account_change": {"action": "issue_key", "username": username, "token": key}})
+            }
+            crate::maintenance::InfraOperation::AccountEnabled { username, enabled } => {
+                let user_id = find_user_by_username(&mut admin, username)?
+                    .ok_or("пользователь не найден")?;
+                admin.update_user(&user_id, &json!({"enabled": enabled}))?;
+                json!({"account_change": {
+                    "action": if *enabled { "enable" } else { "disable" },
+                    "username": username,
+                }})
+            }
+            crate::maintenance::InfraOperation::AccountSubscription { username, subscription } => {
+                let user_id = find_user_by_username(&mut admin, username)?
+                    .ok_or("пользователь не найден")?;
+                let expires = crate::cloud::parse_expiry(subscription)?;
+                let patch = match expires {
+                    Some(unix) => json!({
+                        "subscription_kind": "expires_at",
+                        "subscription_expires_at": unix,
+                    }),
+                    None => json!({"subscription_kind": "unlimited"}),
+                };
+                admin.update_user(&user_id, &patch)?;
+                json!({"account_change": {"action": "subscription", "username": username}})
+            }
+            crate::maintenance::InfraOperation::SubscriptionExpiry { id, expires } => {
+                let user_id = find_subscription(&mut admin, id)?
+                    .ok_or("подписка не найдена")?;
+                let unix = crate::cloud::parse_expiry(expires)?
+                    .ok_or("срок подписки не задан")?;
+                admin.update_user(&user_id, &json!({
+                    "subscription_kind": "expires_at",
+                    "subscription_expires_at": unix,
+                }))?;
+                json!({"account_change": {"action": "group_expiry", "username": id}})
+            }
+            crate::maintenance::InfraOperation::SubscriptionEnabled { id, enabled } => {
+                let user_id = find_subscription(&mut admin, id)?
+                    .ok_or("подписка не найдена")?;
+                admin.update_user(&user_id, &json!({"enabled": enabled}))?;
+                json!({"account_change": {
+                    "action": if *enabled { "group_enable" } else { "group_disable" },
+                    "username": id,
+                }})
+            }
+            crate::maintenance::InfraOperation::SubscriptionPremium { id, quota_gb } => {
+                let user_id = find_subscription(&mut admin, id)?
+                    .ok_or("подписка не найдена")?;
+                admin.update_user(&user_id, &json!({"premium_gb": quota_gb}))?;
+                json!({"account_change": {"action": "premium", "username": id}})
+            }
+            crate::maintenance::InfraOperation::SubscriptionKey { id } => {
+                let user_id = find_subscription(&mut admin, id)?
+                    .ok_or("подписка не найдена")?;
+                let key = crate::cloud::new_gu_key(&user_id);
+                admin.issue_key(&user_id, &key, "group")?;
+                json!({"account_change": {"action": "group_key", "username": id, "token": key}})
+            }
+            other => {
+                let _ = other;
+                return Err("cloud: infra-операция недоступна в облачном контуре".into());
+            }
+        };
+        let mut inventory = inventory;
+        if let Some(object) = inventory.as_object_mut() {
+            object.insert("admin_key".to_owned(), json!(true));
+        }
+        view["inventory"] = inventory;
+        Ok(view)
+    }
+
     #[cfg(windows)]
     pub(crate) fn server_management(&self, settings: &Settings, endpoint: &str, signed_in: &str,
         action: crate::maintenance::InfraOperation) -> Result<Value, StateError> {
         let endpoint = origin(endpoint)?;
         let signed_in = origin(signed_in)?;
+        if crate::cloud::Cloud::open(settings, &endpoint).is_some()
+            || crate::cloud::Cloud::open(settings, &signed_in).is_some()
+        {
+            return self.cloud_server_management(settings, &endpoint, &signed_in, action);
+        }
         if endpoint != signed_in && (crate::maintenance::operator_node(&endpoint).is_none()
             || crate::maintenance::operator_node(&signed_in).is_none())
         {
@@ -507,6 +835,9 @@ impl Api {
             else {
                 continue;
             };
+            if let Some(cloud) = crate::cloud::Cloud::open(settings, endpoint) {
+                return self.cloud_admin(settings, &cloud, endpoint, op, body, session);
+            }
             #[cfg(windows)]
             {
                 let offline = !crate::maintenance::origin_available(endpoint, &maintenance);
@@ -698,6 +1029,150 @@ impl Api {
         }
         Err(last)
     }
+}
+
+
+fn cloud_manage(admin: &mut crate::cloud::AdminSession, body: &Value) -> Result<Value, StateError> {
+    let action = body["action"].as_str().unwrap_or_default();
+    match action {
+        "create" => {
+            let username = body["username"].as_str().ok_or("username отсутствует")?;
+            let role = body["role"].as_str().unwrap_or("client");
+            let (user_id, gu_key) = admin.create_user(username, role)?;
+            let row = admin
+                .read_user(&user_id)
+                .ok()
+                .map(|read| crate::cloud::account_row(&read["user"], Some(&read["record"])))
+                .unwrap_or_else(|| json!({"user_id": user_id, "username": username}));
+            Ok(json!({
+                "ok": true,
+                "action": "create",
+                "username": username,
+                "user": row,
+                "token": gu_key,
+            }))
+        }
+        "issue_key" => {
+            let username = body["username"].as_str().ok_or("username отсутствует")?;
+            let user_id = find_user_by_username(admin, username)?
+                .ok_or("пользователь не найден")?;
+            let key = crate::cloud::new_gu_key(&user_id);
+            admin.issue_key(&user_id, &key, "issued")?;
+            Ok(json!({"ok": true, "action": "issue_key", "username": username, "token": key}))
+        }
+        "remove" => {
+            let username = body["username"].as_str().ok_or("username отсутствует")?;
+            let user_id = find_user_by_username(admin, username)?
+                .ok_or("пользователь не найден")?;
+            admin.delete_user(&user_id)?;
+            Ok(json!({"ok": true, "action": "remove", "username": username}))
+        }
+        "enable" | "disable" => {
+            let username = body["username"].as_str().ok_or("username отсутствует")?;
+            let enabled = action == "enable";
+            let user_id = find_user_by_username(admin, username)?
+                .ok_or("пользователь не найден")?;
+            admin.update_user(&user_id, &json!({"enabled": enabled}))?;
+            Ok(json!({"ok": true, "action": action, "username": username}))
+        }
+        "subscription" => {
+            let username = body["username"].as_str().ok_or("username отсутствует")?;
+            let subscription = body["subscription"].as_str().unwrap_or("unlimited");
+            let user_id = find_user_by_username(admin, username)?
+                .ok_or("пользователь не найден")?;
+            let expires = crate::cloud::parse_expiry(subscription)?;
+            let patch = match expires {
+                Some(unix) => json!({
+                    "subscription_kind": "expires_at",
+                    "subscription_expires_at": unix,
+                }),
+                None => json!({"subscription_kind": "unlimited"}),
+            };
+            admin.update_user(&user_id, &patch)?;
+            Ok(json!({"ok": true, "action": "subscription", "username": username}))
+        }
+        "premium" | "group_key" | "group_enable" | "group_disable" | "group_expiry" => {
+            let username = body["username"].as_str().ok_or("username отсутствует")?;
+            let user_id = find_subscription(admin, username)?
+                .ok_or("подписка не найдена")?;
+            match action {
+                "premium" => {
+                    let quota = body["subscription"]
+                        .as_str()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    admin.update_user(&user_id, &json!({"premium_gb": quota}))?;
+                }
+                "group_key" => {
+                    let key = crate::cloud::new_gu_key(&user_id);
+                    admin.issue_key(&user_id, &key, "group")?;
+                    return Ok(json!({
+                        "ok": true,
+                        "action": action,
+                        "username": username,
+                        "token": key,
+                    }));
+                }
+                "group_enable" | "group_disable" => {
+                    admin.update_user(&user_id, &json!({"enabled": action == "group_enable"}))?;
+                }
+                "group_expiry" => {
+                    let value = body["subscription"].as_str().unwrap_or("unlimited");
+                    let unix = crate::cloud::parse_expiry(value)?
+                        .ok_or("срок подписки не задан")?;
+                    admin.update_user(&user_id, &json!({
+                        "subscription_kind": "expires_at",
+                        "subscription_expires_at": unix,
+                    }))?;
+                }
+                _ => {}
+            }
+            Ok(json!({"ok": true, "action": action, "username": username}))
+        }
+        _ => Err(format!("cloud: действие {action} неизвестно").into()),
+    }
+}
+
+pub(crate) fn find_user_by_username(
+    admin: &mut crate::cloud::AdminSession,
+    username: &str,
+) -> Result<Option<String>, StateError> {
+    for user in admin.list_users()? {
+        let user_id = user["user_id"].as_str().unwrap_or_default();
+        let record = admin.read_record(user_id).unwrap_or(None);
+        let name = record
+            .as_ref()
+            .and_then(|record| record["username"].as_str())
+            .unwrap_or_default();
+        if name == username {
+            return Ok(Some(user_id.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn find_subscription(
+    admin: &mut crate::cloud::AdminSession,
+    id: &str,
+) -> Result<Option<String>, StateError> {
+    for user in admin.list_users()? {
+        let user_id = user["user_id"].as_str().unwrap_or_default();
+        if user["subscription_id"].as_str() == Some(id) {
+            return Ok(Some(user_id.to_owned()));
+        }
+    }
+    for user in admin.list_users()? {
+        let user_id = user["user_id"].as_str().unwrap_or_default();
+        let record = admin.read_record(user_id).unwrap_or(None);
+        let name = record
+            .as_ref()
+            .and_then(|record| record["subscription_name"].as_str())
+            .unwrap_or_default();
+        if name == id {
+            return Ok(Some(user_id.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 fn clock_warning(local: u64, server: u64, age: u64) -> Option<&'static str> {

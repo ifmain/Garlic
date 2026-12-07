@@ -34,7 +34,7 @@ pub(super) struct Subscription {
     #[serde(default)]
     pub(super) maintenance_nodes: Option<Vec<String>>,
     #[serde(default)]
-    source: Option<String>,
+    pub(super) source: Option<String>,
 }
 #[derive(Deserialize)]
 pub(super) struct Device {
@@ -356,6 +356,10 @@ impl Demo {
         let mut services = ui.data(|data| data.get_temp::<bool>(section_id).unwrap_or_default());
         let mut action = None;
         let mut dismiss_key = false;
+        let cloud_admin_missing = sub.source.as_deref() == Some("cloud")
+            && inventory
+                .map(|data| data["admin_key"].as_bool() != Some(true))
+                .unwrap_or(false);
         ui.add_enabled_ui(self.infra_update.is_none(), |ui| {
             framed(ui, p, true, 0.0, |ui| {
                 ui.columns(2, |columns| {
@@ -371,6 +375,22 @@ impl Demo {
                 });
             });
             ui.data_mut(|data| data.insert_temp(section_id, services));
+            if cloud_admin_missing {
+                framed(ui, p, true, 0.0, |ui| {
+                    label(ui, "Ключ администратора не задан.", 16.0, p.text, true);
+                    label(ui, "Введите ключ администратора, чтобы управлять пользователями и подписками.", 13.0, p.muted, false);
+                    let key_id = ui.id().with("cloud-admin-key");
+                    let mut key = ui.data_mut(|data| data.get_temp::<String>(key_id)).unwrap_or_default();
+                    input(ui, p, TextEdit::singleline(&mut key).hint_text("Ключ администратора").char_limit(512).password(true));
+                    if ui.add_enabled_ui(!key.trim().is_empty(), |ui| {
+                        button(ui, p, "Войти как администратор", ButtonKind::Primary)
+                    }).inner.clicked() {
+                        action = Some(InfraOperation::AdminKey { key: key.trim().to_owned() });
+                        key.clear();
+                    }
+                    ui.data_mut(|data| data.insert_temp(key_id, key));
+                });
+            }
             if button(ui, p, "Обновить список", ButtonKind::Secondary).clicked()
                 || (rows.is_none() && !ui.data(|data| data.get_temp::<bool>(load_id).unwrap_or(false)))
             {
