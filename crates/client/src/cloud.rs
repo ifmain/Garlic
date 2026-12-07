@@ -455,6 +455,30 @@ impl DeviceIdentity {
     pub fn sign(&self, message: &[u8]) -> String {
         b64url_encode(&self.signing.sign(message).to_bytes())
     }
+
+    /// Replace the stored installation seed with a fresh one and return the new
+    /// identity. Used when the server rejects the old device (revoked or owned
+    /// by another user): the installation re-registers itself as a new device,
+    /// the way pre-cloud clients always did.
+    pub fn rotate(settings: &Settings) -> Result<Self, StateError> {
+        let raw = random_bytes(32)?;
+        let encoded = b64url_encode(&raw);
+        #[cfg(windows)]
+        let sealed = crate::settings::windows::encode(&encoded)?;
+        #[cfg(not(windows))]
+        let sealed = encoded.clone();
+        garlic_state::save(
+            &settings.side("cloud-device.json"),
+            &json!({"device_version": 1, "seed": sealed}),
+        )?;
+        let secret: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| "cloud device seed повреждён")?;
+        let signing = SigningKey::from_bytes(&secret);
+        let device_id = b64url_encode(&signing.verifying_key().to_bytes()).to_lowercase();
+        Ok(Self { signing, device_id })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -480,17 +504,18 @@ pub fn user_login(
     key: &str,
 ) -> Result<CloudProfile, StateError> {
     let user_id = user_id_from_key(key).ok_or("ключ пользователя повреждён")?;
-    let identity = DeviceIdentity::load_or_create(settings)?;
-    let ts = time();
-    let signature = identity.sign(&device_canonical(&user_id, &identity.device_id, ts));
-    let body = json!({
-        "key": key,
-        "device_id": identity.device_id,
-        "public_key": identity.public_key(),
-        "signature": signature,
-        "ts": ts,
-    });
-    let profile = cloud.call("/auth/login", &body)?;
+    let mut identity = DeviceIdentity::load_or_create(settings)?;
+    let profile = match login_with_identity(cloud, &user_id, key, &identity) {
+        Ok(profile) => profile,
+        Err(error) if device_must_re_register(&error) => {
+            // The stored installation identity was revoked (or bound to another
+            // user). Re-register as a new device, like pre-cloud clients did.
+            let fresh = DeviceIdentity::rotate(settings)?;
+            identity = fresh;
+            login_with_identity(cloud, &user_id, key, &identity)?
+        }
+        Err(error) => return Err(error),
+    };
     let session_id = profile["session_id"]
         .as_str()
         .ok_or("cloud: session_id отсутствует")?
@@ -532,6 +557,29 @@ pub fn user_login(
         container_object,
         device_id: identity.device_id,
     })
+}
+
+fn device_must_re_register(error: &StateError) -> bool {
+    let text = error.to_string();
+    text.contains("Устройство отозвано") || text.contains("Устройство принадлежит другому пользователю")
+}
+
+fn login_with_identity(
+    cloud: &Cloud,
+    user_id: &str,
+    key: &str,
+    identity: &DeviceIdentity,
+) -> Result<Value, StateError> {
+    let ts = time();
+    let signature = identity.sign(&device_canonical(user_id, &identity.device_id, ts));
+    let body = json!({
+        "key": key,
+        "device_id": identity.device_id,
+        "public_key": identity.public_key(),
+        "signature": signature,
+        "ts": ts,
+    });
+    cloud.call("/auth/login", &body)
 }
 
 /// Build the shell \`Subscription\` view from a cloud profile.
