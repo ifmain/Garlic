@@ -183,13 +183,48 @@ try {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path $dex 'classes.dex'),'classes.dex') | Out-Null
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,
                 (Join-Path $rust 'assets/ZXing-LICENSE.txt'),'licenses/ZXing-LICENSE.txt') | Out-Null
-            foreach ($abi in $androidTargets.Keys) {
-                $library = Join-Path $env:CARGO_TARGET_DIR "$($androidTargets[$abi])/release/libgarlic_demo.so"
-                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $library,
-                    "lib/$abi/libgarlic_demo.so", [IO.Compression.CompressionLevel]::NoCompression) | Out-Null
-            }
         } finally { $archive.Dispose() }
+        # Android R+ refuses DEFLATEd native libraries. Windows PowerShell 5.1 / .NET Framework
+        # silently deflates entries even with NoCompression, so native libraries are added with
+        # 'jar -u0f' (stored), which also preserves the method of every existing entry.
+        $staging = Join-Path $scratch 'native-staging'
+        foreach ($abi in $androidTargets.Keys) {
+            $library = Join-Path $env:CARGO_TARGET_DIR "$($androidTargets[$abi])/release/libgarlic_demo.so"
+            $stagedLibrary = Join-Path $staging "lib/$abi"
+            New-Item -ItemType Directory -Path $stagedLibrary -Force | Out-Null
+            Copy-Item -LiteralPath $library -Destination $stagedLibrary
+            Run (Join-Path $env:JAVA_HOME 'bin/jar.exe') @('-u0f',$unsigned,'-C',$staging,"lib/$abi/libgarlic_demo.so")
+        }
         Run (Join-Path $androidTools 'zipalign.exe') @('-P','16','-f','4',$unsigned,$aligned)
+        # Fail fast when a native library or resources.arsc is compressed or misaligned:
+        # Android 11+ rejects such packages with INSTALL_FAILED_INVALID_APK.
+        $layout = [IO.File]::ReadAllBytes($aligned)
+        $eocd = -1
+        for ($i = $layout.Length - 22; $i -ge 0; $i--) {
+            if ($layout[$i] -eq 0x50 -and $layout[$i+1] -eq 0x4b -and $layout[$i+2] -eq 0x05 -and $layout[$i+3] -eq 0x06) { $eocd = $i; break }
+        }
+        if ($eocd -lt 0) { throw 'APK central directory not found' }
+        $cdOffset = [BitConverter]::ToUInt32($layout, $eocd + 16)
+        $cdCount = [BitConverter]::ToUInt16($layout, $eocd + 10)
+        $p = $cdOffset
+        for ($n = 0; $n -lt $cdCount; $n++) {
+            $nameLen = [BitConverter]::ToUInt16($layout, $p + 28)
+            $extraLen = [BitConverter]::ToUInt16($layout, $p + 30)
+            $commentLen = [BitConverter]::ToUInt16($layout, $p + 32)
+            $localOffset = [BitConverter]::ToUInt32($layout, $p + 42)
+            $name = [Text.Encoding]::UTF8.GetString($layout, $p + 46, $nameLen)
+            if ($name -like 'lib/*.so' -or $name -eq 'resources.arsc') {
+                $localNameLen = [BitConverter]::ToUInt16($layout, $localOffset + 26)
+                $localExtraLen = [BitConverter]::ToUInt16($layout, $localOffset + 28)
+                $method = [BitConverter]::ToUInt16($layout, $localOffset + 8)
+                $dataOffset = $localOffset + 30 + $localNameLen + $localExtraLen
+                $required = if ($name -like 'lib/*.so') { 4096 } else { 4 }
+                if ($method -ne 0 -or ($dataOffset % $required) -ne 0) {
+                    throw "APK entry $name must be stored uncompressed and $required-byte aligned (method=$method, alignment=$($dataOffset % $required))"
+                }
+            }
+            $p += 46 + $nameLen + $extraLen + $commentLen
+        }
         if ($AndroidAssembleOnly) {
             $unsignedName = $packageName -replace '\.apk$', '-unsigned.apk'
             Copy-Item -LiteralPath $aligned -Destination (Join-Path $destination $unsignedName) -Force
