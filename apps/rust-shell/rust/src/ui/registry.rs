@@ -35,6 +35,11 @@ pub(super) struct Subscription {
     pub(super) maintenance_nodes: Option<Vec<String>>,
     #[serde(default)]
     pub(super) source: Option<String>,
+    /// Tunnel origin from the decrypted cloud record; the login origin may be
+    /// a passport-only host that carries no tunnel.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[serde(default)]
+    pub(super) subscription_url: Option<String>,
 }
 #[derive(Deserialize)]
 pub(super) struct Device {
@@ -199,6 +204,8 @@ impl Demo {
                             }
                         }
                     }
+            #[cfg(target_os = "android")]
+            self.mobile_login.set_tunnel(data.subscription_url.as_deref());
                     self.registry = RegistryView::Ready(data);
                 }
                 Ok(Err(message)) => self.notice = Some(message.into()),
@@ -215,6 +222,7 @@ impl Demo {
                         if let Some(token) = data.device_session.take() {
                             self.mobile_login.apply_device_session(token);
                         }
+                        self.mobile_login.set_tunnel(data.subscription_url.as_deref());
                         data
                     };
                     self.registry = RegistryView::Ready(data);

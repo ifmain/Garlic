@@ -9,6 +9,30 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use garlic_internal_network::cloud::PassportState;
+
+const PASSPORT_UNREACHABLE: &str =
+    "Не удалось связаться с сервером авторизации. Проверьте подключение к сети.";
+
+/// Mask cloud-channel failures: the function's own Russian messages pass
+/// through, transport internals do not.
+fn cloud_message(error: &garlic_state::StateError) -> &'static str {
+    let text = error.to_string();
+    if text.contains("Устройство отозвано") {
+        return "Устройство отозвано из подписки.";
+    }
+    if text.contains("Устройство принадлежит другому пользователю") {
+        return "Устройство принадлежит другому пользователю.";
+    }
+    if text.contains("HTTP 401") || text.contains("HTTP 403") {
+        return "Сервер отклонил ключ подписки.";
+    }
+    if text.contains("HTTP 404") {
+        return "Пользователь не найден в подписке.";
+    }
+    "Сервер авторизации не ответил. Проверьте подключение."
+}
+
 pub(super) struct Login {
     origin: String,
     key: String,
@@ -25,6 +49,7 @@ enum AutoResume {
 #[derive(Clone)]
 pub(super) struct Access {
     origin: Url,
+    tunnel: Option<String>,
     key: Option<String>,
     ca: Option<PathBuf>,
 }
@@ -134,6 +159,7 @@ fn legacy_access(origin: &str, session: LegacySession, directory: Option<&Path>)
 {
     Ok(Access {
         origin: trusted_origin(origin)?,
+        tunnel: None,
         key: Some(session.token),
         ca: directory.map(|p| p.join("registry-ca.pem")),
     })
@@ -156,7 +182,7 @@ fn trusted_origin(text: &str) -> Result<Url, &'static str> {
 
 impl Default for Login {
     fn default() -> Self {
-        Self { origin:"https://s1.cs2u.ru:8443".into(), key:String::new(),saved_origins:None,session:None,auto_resume:AutoResume::Unchecked }
+        Self { origin:"https://hello.cs2u.ru".into(), key:String::new(),saved_origins:None,session:None,auto_resume:AutoResume::Unchecked }
     }
 }
 
@@ -170,6 +196,7 @@ impl Login {
     pub(super) fn enter_paired(&mut self, directory: Option<&PathBuf>) -> Result<(), &'static str> {
         self.session = Some(Access {
             origin: trusted_origin(&self.origin)?,
+            tunnel: None,
             key: None,
             ca: directory.map(|p| p.join("registry-ca.pem")),
         });
@@ -240,6 +267,7 @@ impl Login {
         let key = std::mem::take(&mut self.key).trim().to_owned();
         self.session = Some(Access {
             origin: url,
+            tunnel: None,
             key: Some(key),
             ca: directory.map(|p| p.join("registry-ca.pem")),
         });
@@ -248,7 +276,18 @@ impl Login {
 }
 
 impl Access {
-    pub(super) fn tunnel_login(&self) -> Option<(&str,&str)> {Some((self.origin.as_str(),self.key.as_deref()?))}
+    pub(super) fn tunnel_login(&self) -> Option<(&str,&str)> {
+        // A cloud login starts at the passport host; the tunnel origin only
+        // becomes known once the record decrypts (subscription_url). Until
+        // then a passport-only origin must not be handed to the tunnel.
+        if self.tunnel.is_none()
+            && self.key.as_deref().is_some_and(|key| key.starts_with("gu_"))
+            && self.origin.port().is_none()
+        {
+            return None;
+        }
+        Some((self.tunnel.as_deref().unwrap_or(self.origin.as_str()), self.key.as_deref()?))
+    }
     pub(super) fn can_manage(&self) -> bool {
         self.key.as_deref().is_some_and(|key| !key.starts_with("gp_"))
     }
@@ -279,41 +318,56 @@ impl Access {
 
     fn read_registry(&self, operation: Operation, app: &winit::platform::android::activity::AndroidApp, id: &str)
         -> Result<Subscription, &'static str> {
-        // Yandex cloud channel: gu_ key + TXT passport. Any failure falls
-        // through to the legacy coordinator below (dual channel during migration).
+        // Yandex cloud channel: gu_ key + TXT passport. The passport state
+        // decides: Found or Failed means the cloud owns this operation (errors
+        // surface masked, never against a passport-only host); Absent means the
+        // host has no passport and the legacy coordinator below keeps the dual
+        // channel during migration.
         if let (Some(key), Some(directory)) = (
             self.key.as_deref().filter(|key| key.starts_with("gu_")),
             self.ca.as_deref().and_then(Path::parent),
         ) {
             let origin = self.origin.as_str();
-            let outcome = match &operation {
-                Operation::Read => Some(garlic_internal_network::cloud::mobile_subscription(
-                    directory, origin, key,
-                )),
-                Operation::Infra { origin: session_origin, .. }
-                    if session_origin.trim_end_matches('/') == origin.trim_end_matches('/') =>
-                {
-                    let action = match &operation {
-                        Operation::Infra { action, .. } => action,
-                        _ => unreachable!(),
-                    };
-                    Some(garlic_internal_network::cloud::mobile_management(
-                        directory, origin, key, action,
-                    ))
-                }
-                Operation::Revoke(device_id) => Some(
-                    garlic_internal_network::cloud::mobile_device_revoke(
-                        directory, origin, key, device_id,
-                    )
-                    .and_then(|_| garlic_internal_network::cloud::mobile_subscription(
+            let state = garlic_internal_network::cloud::passport_state(
+                &garlic_internal_network::cloud::mobile_settings(directory),
+                origin,
+            );
+            if state != PassportState::Absent {
+                let outcome = match &operation {
+                    Operation::Read => Some(garlic_internal_network::cloud::mobile_subscription(
                         directory, origin, key,
                     )),
-                ),
-                _ => None,
-            };
-            if let Some(Ok(view)) = outcome {
-                return serde_json::from_value(view)
-                    .map_err(|_| "Сервер вернул неизвестный формат подписки.");
+                    Operation::Infra { origin: session_origin, .. }
+                        if session_origin.trim_end_matches('/') == origin.trim_end_matches('/') =>
+                    {
+                        let action = match &operation {
+                            Operation::Infra { action, .. } => action,
+                            _ => unreachable!(),
+                        };
+                        Some(garlic_internal_network::cloud::mobile_management(
+                            directory, origin, key, action,
+                        ))
+                    }
+                    Operation::Revoke(device_id) => Some(
+                        garlic_internal_network::cloud::mobile_device_revoke(
+                            directory, origin, key, device_id,
+                        )
+                        .and_then(|_| garlic_internal_network::cloud::mobile_subscription(
+                            directory, origin, key,
+                        )),
+                    ),
+                    _ => None,
+                };
+                if let Some(outcome) = outcome {
+                    return match outcome {
+                        Ok(view) => serde_json::from_value(view)
+                            .map_err(|_| "Сервер вернул неизвестный формат подписки."),
+                        Err(error) => Err(match state {
+                            PassportState::Found(_) => cloud_message(&error),
+                            _ => PASSPORT_UNREACHABLE,
+                        }),
+                    };
+                }
             }
         }
         let mut builder = Client::builder()
@@ -548,6 +602,14 @@ impl Login {
     pub(super) fn apply_device_session(&mut self, token: String) {
         if let Some(access) = &mut self.session {
             access.key = Some(token);
+        }
+    }
+
+    /// Point the tunnel at the subscription server once the record decrypts.
+    pub(super) fn set_tunnel(&mut self, url: Option<&str>) {
+        let Some(access) = &mut self.session else { return; };
+        if let Some(url) = url.and_then(|url| trusted_origin(url).ok()) {
+            access.tunnel = Some(url.to_string());
         }
     }
 

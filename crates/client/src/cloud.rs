@@ -15,7 +15,11 @@ use base64::{
 use ed25519_dalek::{Signer, SigningKey};
 use garlic_state::StateError;
 use serde_json::{json, Value};
-use std::{env, io::Read, time::Duration};
+use std::{
+    env,
+    io::Read,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 pub const PASSPORT_TTL: u64 = 600;
 pub const MAX_BLOB: usize = 2 * 1024 * 1024;
@@ -60,34 +64,50 @@ fn parse_passport(value: &Value) -> Option<Passport> {
     })
 }
 
-/// Look up the cloud passport for the endpoint host.
-///
-/// Order: GARLIC_PASSPORT_* environment overrides, cached TXT answers (TTL 600),
-/// then DNS-over-HTTPS (Google, then Cloudflare). Any failure yields `None`
-/// so callers fall back to the legacy channel untouched.
-pub fn passport_lookup(settings: &Settings, endpoint: &str) -> Option<Passport> {
-    if let (Ok(api), Ok(function)) = (
-        env::var("GARLIC_PASSPORT_API"),
-        env::var("GARLIC_PASSPORT_FUNCTION"),
-    ) {
-        if let (Some(api), Some(function)) = (clean_host(&api), clean_host(&function)) {
-            return Some(Passport { api, function });
+/// Outcome of probing a host's TXT passport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PassportState {
+    /// TXT answers carry `api=` + `function=`.
+    Found(Passport),
+    /// The host answers authoritatively but carries no passport
+    /// (NOERROR/NODATA or NXDOMAIN): callers may fall back to the legacy channel.
+    Absent,
+    /// No transport produced an authoritative answer (network/DNS trouble).
+    Failed,
+}
+
+fn passport_from_tokens<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<Passport> {
+    let mut api = None;
+    let mut function = None;
+    for token in tokens {
+        let token = token.trim_matches('"');
+        if let Some(rest) = token.strip_prefix("api=") {
+            api = clean_host(rest);
+        }
+        if let Some(rest) = token.strip_prefix("function=") {
+            function = clean_host(rest);
         }
     }
-    let host = host_of(endpoint)?;
-    let cache = format!("cloud-passport-{}.json", host.replace('.', "_"));
-    if let Ok(cached) = garlic_state::read::<Value>(&settings.side(&cache)) {
-        let at = cached["at"].as_u64().unwrap_or_default();
-        if at.saturating_add(PASSPORT_TTL) > time() {
-            if let Some(passport) = parse_passport(&cached["passport"]) {
-                return Some(passport);
-            }
-        }
-    }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(8))
+    Some(Passport {
+        api: api?,
+        function: function?,
+    })
+}
+
+enum Probe {
+    Found(Passport),
+    Absent,
+    Failed,
+}
+
+/// DNS-over-HTTPS TXT probe: Google, then Cloudflare, 4s each.
+fn doh_probe(host: &str) -> Probe {
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(4))
         .build()
-        .ok()?;
+    else {
+        return Probe::Failed;
+    };
     for base in ["https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"] {
         let url = format!("{base}?name={host}&type=TXT");
         let Ok(response) = client
@@ -100,32 +120,232 @@ pub fn passport_lookup(settings: &Settings, endpoint: &str) -> Option<Passport> 
         let Ok(value) = response.json::<Value>() else {
             continue;
         };
-        let Some(answer) = value["Answer"].as_array() else {
-            continue;
-        };
-        let mut api = None;
-        let mut function = None;
-        for row in answer {
-            let Some(data) = row["data"].as_str() else {
-                continue;
-            };
-            for token in data.split_whitespace() {
-                let token = token.trim_matches('"');
-                if let Some(rest) = token.strip_prefix("api=") {
-                    api = clean_host(rest);
-                }
-                if let Some(rest) = token.strip_prefix("function=") {
-                    function = clean_host(rest);
+        let status = value["Status"].as_u64().unwrap_or_default();
+        let mut texts = Vec::new();
+        if let Some(answer) = value["Answer"].as_array() {
+            for row in answer {
+                if let Some(data) = row["data"].as_str() {
+                    texts.push(data.to_owned());
                 }
             }
         }
-        if let (Some(api), Some(function)) = (api, function) {
-            let passport = Passport { api, function };
-            let _ = settings.cache(&cache, &json!({"passport": passport, "at": time()}));
-            return Some(passport);
+        if texts.is_empty() {
+            // NOERROR/NODATA or NXDOMAIN: authoritative, no passport.
+            if status == 0 || status == 3 {
+                return Probe::Absent;
+            }
+            continue;
+        }
+        if let Some(passport) = passport_from_tokens(
+            texts.iter().map(String::as_str).flat_map(|text| text.split_whitespace()),
+        ) {
+            return Probe::Found(passport);
         }
     }
-    None
+    Probe::Failed
+}
+
+fn dns_txt_query(host: &str) -> Vec<u8> {
+    let mut query = Vec::with_capacity(64 + host.len());
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|stamp| (stamp.as_nanos() as u16) ^ 0x5A69)
+        .unwrap_or(0x5A69);
+    query.extend_from_slice(&id.to_be_bytes());
+    query.extend_from_slice(&[0x01, 0x00]);
+    for label in host.split('.') {
+        let label = &label.as_bytes()[..label.len().min(63)];
+        query.push(label.len() as u8);
+        query.extend_from_slice(label);
+    }
+    query.push(0x00);
+    query.extend_from_slice(&[0x00, 0x10, 0x00, 0x01]);
+    query
+}
+
+fn parse_txt_response(data: &[u8]) -> Option<Probe> {
+    if data.len() < 12 {
+        return None;
+    }
+    let rcode = data[3] & 0x0F;
+    if rcode == 3 {
+        return Some(Probe::Absent);
+    }
+    if rcode != 0 {
+        return Some(Probe::Failed);
+    }
+    let ancount = u16::from_be_bytes([data[6], data[7]]) as usize;
+    let mut pos = 12usize;
+    loop {
+        if pos >= data.len() {
+            return None;
+        }
+        let len = data[pos] as usize;
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if len & 0xC0 != 0 {
+            pos += 2;
+            break;
+        }
+        pos += 1 + len;
+        if pos > data.len() {
+            return None;
+        }
+    }
+    if pos + 4 > data.len() {
+        return None;
+    }
+    pos += 4;
+    let mut texts: Vec<String> = Vec::new();
+    for _ in 0..ancount {
+        loop {
+            if pos >= data.len() {
+                return None;
+            }
+            let byte = data[pos];
+            if byte & 0xC0 == 0xC0 {
+                pos += 2;
+                break;
+            }
+            if byte == 0 {
+                pos += 1;
+                break;
+            }
+            pos += 1 + byte as usize;
+            if pos > data.len() {
+                return None;
+            }
+        }
+        if pos + 10 > data.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let rdlength = u16::from_be_bytes([data[pos + 8], data[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlength > data.len() {
+            return None;
+        }
+        let rdata = &data[pos..pos + rdlength];
+        pos += rdlength;
+        if rtype != 16 {
+            continue;
+        }
+        let mut chunk = Vec::new();
+        let mut off = 0usize;
+        while off < rdata.len() {
+            let len = rdata[off] as usize;
+            off += 1;
+            if off + len > rdata.len() {
+                break;
+            }
+            chunk.extend_from_slice(&rdata[off..off + len]);
+            off += len;
+        }
+        if let Ok(text) = String::from_utf8(chunk) {
+            texts.push(text);
+        }
+    }
+    if texts.is_empty() {
+        return Some(Probe::Absent);
+    }
+    match passport_from_tokens(
+        texts.iter().map(String::as_str).flat_map(|text| text.split_whitespace()),
+    ) {
+        Some(passport) => Some(Probe::Found(passport)),
+        None => Some(Probe::Failed),
+    }
+}
+
+/// Raw UDP DNS TXT probe (8.8.8.8, 1.1.1.1, 77.88.8.8; 1.5s each) for
+/// networks where DNS-over-HTTPS is blocked.
+fn udp_txt_probe(host: &str) -> Probe {
+    use std::net::UdpSocket;
+    let mut absent = false;
+    for server in ["8.8.8.8:53", "1.1.1.1:53", "77.88.8.8:53"] {
+        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(1500)));
+        let _ = socket.set_write_timeout(Some(Duration::from_millis(1500)));
+        if socket.send_to(&dns_txt_query(host), server).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 2048];
+        let Ok((len, _)) = socket.recv_from(&mut buf) else {
+            continue;
+        };
+        match parse_txt_response(&buf[..len]) {
+            Some(Probe::Found(passport)) => return Probe::Found(passport),
+            Some(Probe::Absent) => absent = true,
+            _ => continue,
+        }
+    }
+    if absent {
+        Probe::Absent
+    } else {
+        Probe::Failed
+    }
+}
+
+/// Look up the cloud passport for the endpoint host.
+///
+/// Order: GARLIC_PASSPORT_* environment overrides, cached TXT answers (TTL 600),
+/// DNS-over-HTTPS (Google, then Cloudflare), then raw UDP DNS TXT.
+pub fn passport_lookup(settings: &Settings, endpoint: &str) -> Option<Passport> {
+    match passport_state(settings, endpoint) {
+        PassportState::Found(passport) => Some(passport),
+        PassportState::Absent | PassportState::Failed => None,
+    }
+}
+
+/// Probe the passport for `endpoint` and classify the outcome so callers can
+/// tell "host has no passport" (authoritative absence) from "couldn't check"
+/// (transport failure) instead of collapsing both into `None`.
+pub fn passport_state(settings: &Settings, endpoint: &str) -> PassportState {
+    if let (Ok(api), Ok(function)) = (
+        env::var("GARLIC_PASSPORT_API"),
+        env::var("GARLIC_PASSPORT_FUNCTION"),
+    ) {
+        if let (Some(api), Some(function)) = (clean_host(&api), clean_host(&function)) {
+            return PassportState::Found(Passport { api, function });
+        }
+    }
+    let Some(host) = host_of(endpoint) else {
+        return PassportState::Failed;
+    };
+    let cache = format!("cloud-passport-{}.json", host.replace('.', "_"));
+    if let Ok(cached) = garlic_state::read::<Value>(&settings.side(&cache)) {
+        let at = cached["at"].as_u64().unwrap_or_default();
+        if at.saturating_add(PASSPORT_TTL) > time() {
+            if let Some(passport) = parse_passport(&cached["passport"]) {
+                return PassportState::Found(passport);
+            }
+        }
+    }
+    let mut absent = false;
+    match doh_probe(&host) {
+        Probe::Found(passport) => {
+            let _ = settings.cache(&cache, &json!({"passport": passport, "at": time()}));
+            return PassportState::Found(passport);
+        }
+        Probe::Absent => absent = true,
+        Probe::Failed => {}
+    }
+    match udp_txt_probe(&host) {
+        Probe::Found(passport) => {
+            let _ = settings.cache(&cache, &json!({"passport": passport, "at": time()}));
+            return PassportState::Found(passport);
+        }
+        Probe::Absent => absent = true,
+        Probe::Failed => {}
+    }
+    if absent {
+        PassportState::Absent
+    } else {
+        PassportState::Failed
+    }
 }
 
 enum CloudError {
