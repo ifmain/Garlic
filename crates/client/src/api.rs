@@ -49,13 +49,13 @@ fn subscription_login_skips_known_maintenance_before_tls() -> Result<(), StateEr
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
-    let host = "w3.cs2u.ru";
+    let host = "s2.cs2u.ru";
     let endpoint = format!("https://{host}:{}", addr.port());
     settings.save_key("fixture-device-token", vec![endpoint.clone()])?;
     let cfg = Config { control_urls: vec![endpoint], storage_urls: Vec::new(), ..Config::default() };
     let mut api = Api::new(&cfg, &settings)?;
     api.client = Client::builder().no_proxy().resolve(host, addr).timeout(Duration::from_millis(300)).build()?;
-    garlic_state::save(&settings.side("node-maintenance.json"), &["t2"])?;
+    garlic_state::save(&settings.side("node-maintenance.json"), &["s2"])?;
     let error = api.admin(&settings, &cfg, "subscription-installation", None).unwrap_err();
     assert_eq!(error.to_string(), "server under maintenance");
     assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
@@ -150,6 +150,16 @@ impl Api {
             .timeout(Duration::from_millis(
                 cfg.request_timeout_ms.clamp(100, 120_000),
             ));
+        // The bundled Garlic network CA is always trusted. Legacy fleet
+        // coordinators (s1/t1/s2…) present leaves signed by it, and the
+        // well-known enrollment host on :443 may be retired during the t2
+        // migration — enrollment alone must not gate the legacy channel.
+        builder = builder.add_root_certificate(
+            reqwest::Certificate::from_pem(include_bytes!(
+                "../../../apps/rust-shell/rust/assets/garlic-ca.pem"
+            ))
+            .map_err(|_| "invalid bundled Garlic CA")?,
+        );
         if let Some(path) = env::var_os("GARLIC_CA_CERT") {
             let roots = reqwest::Certificate::from_pem_bundle(&std::fs::read(path)?)?;
             if roots.is_empty() {
@@ -212,7 +222,7 @@ impl Api {
             if bootstrap.contains_key(host) {
                 continue;
             }
-            let gateways = if entry_relay { vec!["t1.cs2u.ru", "t2.cs2u.ru"] } else { vec![host] };
+            let gateways = vec![host];
             let peers: Vec<_> = gateways.into_iter()
                 .filter(|gateway| crate::maintenance::host_available(gateway, &maintenance))
                 .filter_map(|gateway| (gateway, 0).to_socket_addrs().ok())
@@ -384,8 +394,34 @@ impl Api {
     }
     pub fn connect(&self, settings: &Settings, url: &str, key: &str) -> Result<Value, StateError> {
         let endpoint = origin(url)?;
+        // Legacy subscription keys (`gs_`) and paired tokens (`gp_`) only
+        // work on fleet coordinators: a non-fleet host (e.g. the cloud
+        // passport address) routes the login to the default coordinator.
+        let endpoint = match crate::maintenance::legacy_key_fleet_origin(key, &endpoint) {
+            Some(fallback) => fallback.to_owned(),
+            None => endpoint,
+        };
         if let Some(cloud) = crate::cloud::Cloud::open(settings, &endpoint) {
             return self.connect_cloud(settings, &cloud, &endpoint, key);
+        }
+        // A cloud key (`gu_`) needs a DNS TXT passport. On a non-fleet host
+        // without one the legacy call below would only produce an opaque
+        // transport error.
+        if key.starts_with("gu_")
+            && reqwest::Url::parse(&endpoint)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .and_then(|host| crate::maintenance::fleet_node(&host))
+                .is_none()
+        {
+            return Err(match crate::cloud::passport_state(settings, &endpoint) {
+                crate::cloud::PassportState::Absent => {
+                    "Облачный ключ gu_ не найден по этому адресу: введите адрес сервера Garlic из письма с ключом (например https://s1.cs2u.ru:8443).".into()
+                }
+                _ => {
+                    "Не удалось проверить DNS-паспорт облачного адреса. Проверьте подключение и повторите вход.".into()
+                }
+            });
         }
         let account = self.call(&endpoint, Method::GET, "/v1/auth/me", Some(key), None, None)?;
         let principal: Principal = serde_json::from_value(account["principal"].clone())?;
@@ -408,6 +444,10 @@ impl Api {
                 _ => continue,
             };
             let address = origin(node["url"].as_str().ok_or("missing node address")?)?;
+            // Retired t1/t2 entry nodes stay out of the 0.9.53 control list.
+            if crate::maintenance::is_fleet_control_origin(&address) {
+                continue;
+            }
             if !dest.contains(&address) {
                 dest.push(address);
             }
@@ -460,7 +500,7 @@ impl Api {
         // Best-effort legacy network directory: cloud login only replaces auth.
         let mut controls = vec![endpoint.to_owned()];
         let mut exits = vec![];
-        for node in ["https://t1.cs2u.ru:8443", "https://t2.cs2u.ru:8443"] {
+        for node in [crate::maintenance::LEGACY_KEY_HOME] {
             let Ok(directory) =
                 self.call(node, Method::GET, "/v1/network", Some(key), None, None)
             else {
@@ -473,6 +513,10 @@ impl Api {
                 let Some(address) = row["url"].as_str().and_then(|value| origin(value).ok()) else {
                     continue;
                 };
+                // Retired t1/t2 entry nodes stay out of the 0.9.53 control list.
+                if crate::maintenance::is_fleet_control_origin(&address) {
+                    continue;
+                }
                 match row["role"].as_str() {
                     Some("ru") => {
                         if !controls.contains(&address) {

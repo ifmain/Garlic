@@ -534,16 +534,16 @@ fn reserve_observes_maintenance_changes_after_loading() {
     let dir = std::env::temp_dir().join(format!("garlic-maintenance-{}", Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     let settings = Settings { config: dir.join("client.json") };
-    let address = "https://w3.cs2u.ru:8443";
+    let address = "https://s2.cs2u.ru:8443";
     let path = dir.join("slot.json");
     garlic_state::save(&path, &serde_json::json!({
         "enabled": true, "connections": [{"kind":"https","address":address}]
     })).unwrap();
     let gate = SlotGate::new(path).with_maintenance(&settings);
-    for (nodes, allowed) in [(vec![], true), (vec!["t2"], false), (vec![], true)] {
+    for (nodes, allowed) in [(vec![], true), (vec!["s2"], false), (vec![], true)] {
         garlic_state::save(&settings.side("node-maintenance.json"), &nodes).unwrap();
         assert_eq!(gate.allows_https(address), allowed);
-        assert_eq!(gate.available("ssh://194.87.111.169:22"), allowed);
+        assert_eq!(gate.available("ssh://179.254.152.111:22"), allowed);
         assert!(gate.available("ssh://s3.cs2u.ru:22"));
     }
     std::fs::remove_dir_all(dir).unwrap();

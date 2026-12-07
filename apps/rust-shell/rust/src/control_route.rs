@@ -7,8 +7,6 @@ pub(crate) fn alternatives(origin: &str) -> &'static [&'static str] {
         "https://s3.cs2u.ru:8443" => &["https://212.34.147.227:8443"],
         "https://s1.cs2u.ru:8443" => &["https://s2.cs2u.ru:8443"],
         "https://s2.cs2u.ru:8443" => &["https://s1.cs2u.ru:8443"],
-        "https://t1.cs2u.ru:8443" => &["https://t2.cs2u.ru:8443"],
-        "https://t2.cs2u.ru:8443" => &["https://t1.cs2u.ru:8443"],
         _ => &[],
     }
 }

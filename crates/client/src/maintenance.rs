@@ -1,13 +1,17 @@
-pub use garlic_client_logic::management::{fleet_node, FLEET, InfraOperation, operator_node};
+pub use garlic_client_logic::management::{
+    fleet_node, legacy_key_fleet_origin, operator_node, FLEET, LEGACY_KEY_HOME, InfraOperation,
+};
 
 pub fn host_available(host: &str, maintenance: &[String]) -> bool {
     fleet_node(host).is_none_or(|id| !maintenance.iter().any(|node| node == id))
 }
 
+/// Legacy entry nodes retired in 0.9.53. Stale sessions saved on them
+/// are redirected to the default coordinator instead of connecting.
 pub fn is_fleet_control_origin(origin: &str) -> bool {
     url::Url::parse(origin).ok()
-        .and_then(|url| url.host_str().and_then(fleet_node))
-        .is_some_and(|node| matches!(node, "t1" | "t2"))
+.and_then(|url| url.host_str().map(|host| host.trim_end_matches('.').to_ascii_lowercase()))
+        .is_some_and(|host| matches!(host.as_str(), "t1.cs2u.ru" | "t2.cs2u.ru" | "w3.cs2u.ru" | "80.64.31.193" | "194.87.111.169"))
 }
 
 pub fn origin_available(origin: &str, maintenance: &[String]) -> bool {
@@ -61,23 +65,25 @@ mod tests {
         assert_eq!(first(&[], None), Some("https://s1.cs2u.ru:8443"));
     }
     #[test]
-    fn fleet_control_aliases_are_excluded_from_data_routes() {
+    fn retired_entry_nodes_stay_recognized_for_session_redirect() {
         for host in ["t1.cs2u.ru", "T2.CS2U.RU.", "w3.cs2u.ru", "80.64.31.193", "194.87.111.169"] {
             assert!(is_fleet_control_origin(&format!("https://{host}:8443")));
         }
-        assert!(!is_fleet_control_origin("https://s1.cs2u.ru:8443"));
+        for host in ["s1.cs2u.ru", "s2.cs2u.ru", "s3.cs2u.ru"] {
+            assert!(!is_fleet_control_origin(&format!("https://{host}:8443")));
+        }
         assert!(!is_fleet_control_origin("https://t1.cs2u.ru.example.org:8443"));
     }
     #[test]
-    fn maintenance_matches_aliases_without_matching_other_domains() {
-        let offline = vec!["t2".to_string()];
-        for address in ["w3.cs2u.ru", "T2.CS2U.RU.", "194.87.111.169"] {
+    fn maintenance_matches_fleet_aliases_without_matching_other_domains() {
+        let offline = vec!["s2".to_string()];
+        for address in ["s2.cs2u.ru", "S2.CS2U.RU.", "179.254.152.111"] {
             let origin = format!("https://{address}:8443");
             assert!(!origin_available(&origin, &offline));
             assert!(origin_available(&origin, &[]));
         }
         assert!(origin_available("https://t1.cs2u.ru:8443", &offline));
-        assert!(origin_available("https://w3.cs2u.ru.example.org:8443", &offline));
+        assert!(origin_available("https://s2.cs2u.ru.example.org:8443", &offline));
         assert!(!origin_available("invalid URL", &offline));
     }
 }

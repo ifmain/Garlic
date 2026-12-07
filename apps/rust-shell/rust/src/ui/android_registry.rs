@@ -14,6 +14,11 @@ use garlic_internal_network::cloud::PassportState;
 const PASSPORT_UNREACHABLE: &str =
     "Не удалось связаться с сервером авторизации. Проверьте подключение к сети.";
 
+/// A `gu_` cloud key entered on a host with no DNS passport and no fleet
+/// coordinator: the legacy channel below cannot answer it.
+const GU_KEY_NO_PASSPORT: &str =
+    "Облачный ключ gu_ не найден по этому адресу. Введите адрес сервера Garlic из письма с ключом (например https://s1.cs2u.ru:8443).";
+
 /// Mask cloud-channel failures: the function's own Russian messages pass
 /// through, transport internals do not.
 fn cloud_message(error: &garlic_internal_network::StateError) -> &'static str {
@@ -265,8 +270,18 @@ impl Login {
         }
         let url = trusted_origin(&self.origin)?;
         let key = std::mem::take(&mut self.key).trim().to_owned();
+        // Legacy subscription keys (`gs_`) and paired tokens (`gp_`) only
+        // work on fleet coordinators: on a non-fleet host (e.g. the default
+        // cloud passport address) route to the default coordinator instead
+        // of an opaque failure.
+        let origin = garlic_internal_network::maintenance::legacy_key_fleet_origin(
+            &key,
+            url.as_str(),
+        )
+        .and_then(|fallback| trusted_origin(fallback).ok())
+        .unwrap_or(url);
         self.session = Some(Access {
-            origin: url,
+            origin,
             tunnel: None,
             key: Some(key),
             ca: directory.map(|p| p.join("registry-ca.pem")),
@@ -360,20 +375,50 @@ impl Access {
                 };
                 if let Some(outcome) = outcome {
                     return match outcome {
-                        Ok(view) => serde_json::from_value(view)
-                            .map_err(|_| "Сервер вернул неизвестный формат подписки."),
-                        Err(error) => Err(match state {
-                            PassportState::Found(_) => cloud_message(&error),
-                            _ => PASSPORT_UNREACHABLE,
-                        }),
+                        Ok(view) => {
+                            // Cloud logins must survive a restart like legacy
+                            // ones: persist the session so the next start
+                            // resumes instead of asking for the key again.
+                            // Best effort — a write failure must not block.
+                            let _ = garlic_internal_network::save_mobile_session(directory, origin, key);
+                            serde_json::from_value(view)
+                                .map_err(|_| "Сервер вернул неизвестный формат подписки.")
+                        }
+                        Err(error) => {
+                            Err(match state {
+                                PassportState::Found(_) => cloud_message(&error),
+                                _ => PASSPORT_UNREACHABLE,
+                            })
+                        }
                     };
                 }
             }
+        }
+        // A cloud key (`gu_`) needs a DNS TXT passport. On a non-fleet host
+        // without one the legacy coordinator below cannot answer it: say
+        // what is wrong instead of guessing at a transport error.
+        if self.key.as_deref().is_some_and(|key| key.starts_with("gu_"))
+            && self
+                .origin
+                .host_str()
+                .map_or(true, |host| {
+                    garlic_internal_network::maintenance::fleet_node(host).is_none()
+                })
+        {
+            return Err(GU_KEY_NO_PASSPORT);
         }
         let mut builder = Client::builder()
             .https_only(true)
             .redirect(Policy::none())
             .timeout(Duration::from_secs(12));
+        // The bundled Garlic network CA is always trusted: legacy fleet
+        // coordinators present leaves signed by it even when the well-known
+        // enrollment host on :443 is gone. A registry CA file, when present,
+        // is trusted on top.
+        builder = builder.add_root_certificate(
+            reqwest::Certificate::from_pem(include_bytes!("../../assets/garlic-ca.pem"))
+                .map_err(|_| "Ошибка сертификата Garlic.")?,
+        );
         if let Some(path) = &self.ca {
             match std::fs::read(path) {
                 Ok(data) => {
@@ -381,7 +426,7 @@ impl Access {
                         .map_err(|_| "Не удалось прочитать сертификат сервера.")?;
                     builder = builder.add_root_certificate(ca);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => { builder=builder.add_root_certificate(reqwest::Certificate::from_pem(include_bytes!("../../assets/garlic-ca.pem")).map_err(|_| "Ошибка сертификата Garlic.")?); },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Err("Не удалось прочитать сертификат сервера."),
             }
         }

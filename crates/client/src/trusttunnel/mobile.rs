@@ -117,7 +117,7 @@ pub fn run_mobile_route(
     rt.block_on(async {
         let addresses = if ingress {
             let mut peers = Vec::new();
-            for entry in ["t1.cs2u.ru", "t2.cs2u.ru"] {
+            for entry in ["s1.cs2u.ru"] {
                 if !crate::maintenance::host_available(entry, maintenance) { continue; }
                 if let Ok(Ok(found)) = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((entry, 9445))).await {
                     peers.extend(found);

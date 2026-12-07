@@ -489,7 +489,7 @@ mod tests {
             {
                 let settings = crate::settings::Settings { config: gate_file.with_extension("client") };
                 let _status_cleanup = RemoveOnlyFixture(settings.side("node-maintenance.json"));
-                let primary = "https://w3.cs2u.ru:8443";
+                let primary = "https://s2.cs2u.ru:8443";
                 let alternate = "https://s3.cs2u.ru:8443";
                 std::fs::write(&gate_file, serde_json::json!({"enabled":true, "connections":[
                     {"kind":"https","address":primary},{"kind":"https","address":alternate}
@@ -513,7 +513,7 @@ mod tests {
                     (Arc::new(make("loopback-test/http", &leaf)?), daemon, alternate.to_owned())
                 ], gate);
                 for offline in [false, true, false] {
-                    let nodes = if offline { vec!["t2"] } else { Vec::new() };
+                    let nodes = if offline { vec!["s2"] } else { Vec::new() };
                     garlic_state::save(&settings.side("node-maintenance.json"), &nodes)?;
                     let before = accepts.load(std::sync::atomic::Ordering::SeqCst);
                     let mut stream = routes.open(&destination).await?;

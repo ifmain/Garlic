@@ -100,7 +100,7 @@ enum Probe {
     Failed,
 }
 
-/// DNS-over-HTTPS TXT probe: Google, then Cloudflare, 4s each.
+/// DNS-over-HTTPS TXT probe across public resolvers, 4s each.
 fn doh_probe(host: &str) -> Probe {
     let Ok(client) = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(4))
@@ -108,7 +108,12 @@ fn doh_probe(host: &str) -> Probe {
     else {
         return Probe::Failed;
     };
-    for base in ["https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"] {
+    for base in [
+        "https://dns.google/resolve",
+        "https://cloudflare-dns.com/dns-query",
+        "https://dns.quad9.net/dns-query",
+        "https://basic.dns.yandex.net/dns-query",
+    ] {
         let url = format!("{base}?name={host}&type=TXT");
         let Ok(response) = client
             .get(&url)
@@ -120,7 +125,10 @@ fn doh_probe(host: &str) -> Probe {
         let Ok(value) = response.json::<Value>() else {
             continue;
         };
-        let status = value["Status"].as_u64().unwrap_or_default();
+        // Garbage JSON without a Status field is not an authoritative answer.
+        let Some(status) = value["Status"].as_u64() else {
+            continue;
+        };
         let mut texts = Vec::new();
         if let Some(answer) = value["Answer"].as_array() {
             for row in answer {
@@ -292,7 +300,8 @@ fn udp_txt_probe(host: &str) -> Probe {
 /// Look up the cloud passport for the endpoint host.
 ///
 /// Order: GARLIC_PASSPORT_* environment overrides, cached TXT answers (TTL 600),
-/// DNS-over-HTTPS (Google, then Cloudflare), then raw UDP DNS TXT.
+/// DNS-over-HTTPS (Google, Cloudflare, Quad9, Yandex), then raw UDP DNS
+/// TXT. An expired cached answer is still honoured when every probe fails.
 pub fn passport_lookup(settings: &Settings, endpoint: &str) -> Option<Passport> {
     match passport_state(settings, endpoint) {
         PassportState::Found(passport) => Some(passport),
@@ -316,12 +325,15 @@ pub fn passport_state(settings: &Settings, endpoint: &str) -> PassportState {
         return PassportState::Failed;
     };
     let cache = format!("cloud-passport-{}.json", host.replace('.', "_"));
-    if let Ok(cached) = garlic_state::read::<Value>(&settings.side(&cache)) {
-        let at = cached["at"].as_u64().unwrap_or_default();
+    let cached_passport = garlic_state::read::<Value>(&settings.side(&cache))
+        .ok()
+        .and_then(|cached| {
+            let at = cached["at"].as_u64().unwrap_or_default();
+            parse_passport(&cached["passport"]).map(|passport| (passport, at))
+        });
+    if let Some((passport, at)) = &cached_passport {
         if at.saturating_add(PASSPORT_TTL) > time() {
-            if let Some(passport) = parse_passport(&cached["passport"]) {
-                return PassportState::Found(passport);
-            }
+            return PassportState::Found(passport.clone());
         }
     }
     let mut absent = false;
@@ -343,6 +355,10 @@ pub fn passport_state(settings: &Settings, endpoint: &str) -> PassportState {
     }
     if absent {
         PassportState::Absent
+    } else if let Some((passport, _)) = cached_passport {
+        // Stale but valid answer: DNS trouble on this network must not push
+        // a cloud login into the legacy channel.
+        PassportState::Found(passport)
     } else {
         PassportState::Failed
     }
